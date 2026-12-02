@@ -1,0 +1,407 @@
+#!/usr/bin/env python3
+"""Closed-loop simulation of config.yaml (no Gazebo) + animation of robot, obstacles and opti/pessi plans.
+
+Everything comes from config/config.yaml: margin_kind, safety_factor, pos/vel_uncertainty, obstacles.instances
+(static, dynamic, circular, adversarial), robot.x_init / theta_init, horizon and limits. Change it and run again.
+The robot follows the LIPM of the OCP (the plan of the last solve), the MPC solves again every DT_SUB s.
+
+  cd ~/colcon_ws/src/legged_control/acados_legged_controller/scripts
+  LD_LIBRARY_PATH=$HOME/acados/lib PYTHONPATH= ~/opti_pessi_acados/acados_env/bin/python sim_animate.py --goal 1.0 0.2
+  ... sim_animate.py --goal 1.0 0.2 --save run.gif      (also writes a GIF)
+
+The OCP is generated in /tmp/sim_animate_ocp (c_generated_code is not touched).
+"""
+import argparse
+import math
+import os
+import sys
+import tempfile
+
+import numpy as np
+import yaml
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+DT_SUB = 0.03      # s between two solves
+H_SIM = 0.01       # s, integration step of robot and obstacles (and collision check)
+
+
+class Cfg:
+    def __init__(self, d):
+        for k, v in d.items():
+            setattr(self, k, Cfg(v) if isinstance(v, dict) else v)
+
+
+# ---------------- obstacles (as ObstacleManager.hpp) ----------------
+class Obstacle:
+    def __init__(self, inst, pos_unc, vel_unc):
+        self.kind = inst["type"]
+        self.p = np.array(inst["pos"], float)
+        self.v = np.zeros(2)
+        self.r = inst.get("r_obs", 0.2)
+        self.r_ocp = self.r + pos_unc                 # radius seen by the OCP
+        self.vmax, self.amax = inst.get("y_dot_max", 1.0), inst.get("a_max", 1.0)
+        self.e_v = vel_unc
+        self.speed = inst.get("speed", 0.0)
+        self.t = 0.0
+        if self.kind == "dynamic":                    # trapezoidal back and forth between pos and pos_end
+            self.s0, self.e = self.p.copy(), np.array(inst["pos_end"], float)
+            self.L = np.linalg.norm(self.e - self.s0)
+            self.vp = min(self.speed, math.sqrt(self.amax * self.L))
+            self.ta = self.vp / self.amax
+            self.tl = 2 * self.ta + (self.L - self.vp * self.ta) / self.vp
+        elif self.kind == "circular":
+            self.c = np.array(inst["center"], float)
+            d = self.p - self.c
+            self.R, self.a0 = np.linalg.norm(d), math.atan2(d[1], d[0])
+            self.w = (-1 if inst.get("clockwise", False) else 1) * self.speed / self.R
+        elif self.kind not in ("static", "adversarial"):
+            raise SystemExit(f"obstacle type {self.kind} not supported here")
+
+    def update(self, dt, robot_xy):
+        self.t += dt
+        if self.kind == "dynamic":
+            tau = math.fmod(self.t, 2 * self.tl)
+            back = tau > self.tl
+            tau = tau - self.tl if back else tau
+            if tau < self.ta:
+                s, v = 0.5 * self.amax * tau**2, self.amax * tau
+            elif tau < self.tl - self.ta:
+                s, v = 0.5 * self.vp * self.ta + self.vp * (tau - self.ta), self.vp
+            else:
+                rr = self.tl - tau
+                s, v = self.L - 0.5 * self.amax * rr**2, self.amax * rr
+            if back:
+                s, v = self.L - s, -v
+            u = (self.e - self.s0) / self.L
+            self.p, self.v = self.s0 + s * u, v * u
+        elif self.kind == "circular":
+            a = self.a0 + self.w * self.t
+            self.p = self.c + self.R * np.array([math.cos(a), math.sin(a)])
+            self.v = self.w * self.R * np.array([-math.sin(a), math.cos(a)])
+        elif self.kind == "adversarial":              # towards the robot at speed, |dv| <= a_max dt
+            d = robot_xy - self.p
+            n = np.linalg.norm(d)
+            vd = d / n * self.speed if n > 1e-3 else np.zeros(2)
+            dv = vd - self.v
+            if np.linalg.norm(dv) > self.amax * dt:
+                dv *= self.amax * dt / np.linalg.norm(dv)
+            self.v = self.v + dv
+            self.p = self.p + self.v * dt
+
+    def params(self):          # one slot of p: x, y, r, v_max, a_max, vx, vy, e_v, t0
+        return [self.p[0], self.p[1], self.r_ocp, self.vmax, self.amax, self.v[0], self.v[1], self.e_v, 0.0]
+
+
+GHOST = [15.0, 15.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+
+
+# ---------------- margin of the pessimistic set (as lipm_model.obstacle_margin) ----------------
+def margin(kind, u0, t, vmax, amax):
+    if kind == "leonardelli":
+        return vmax * t
+    if kind == "min_max":
+        return min(vmax * t, u0 * t + 0.5 * amax * t * t)
+    u0 = min(max(u0, -vmax), vmax)
+    ts = (vmax - u0) / amax
+    return vmax * t - 0.5 * amax * ts**2 + 0.5 * amax * max(ts - t, 0.0)**2
+
+
+def set_polygon(kind, k, o, y0, v0, t0, t1, n=72):
+    """Pessimistic set of the step [t0, t1]: {y: d.(y - y0) <= k (r + max(margin(t0), margin(t1))) for every unit d}."""
+    lines = []
+    for an in np.linspace(0, 2 * np.pi, n, endpoint=False):
+        d = np.array([math.cos(an), math.sin(an)])
+        u0 = d @ v0 + o.e_v
+        m = max(margin(kind, u0, t0, o.vmax, o.amax), margin(kind, u0, t1, o.vmax, o.amax))
+        lines.append((d, d @ y0 + k * (o.r_ocp + m)))
+    pts = []
+    for i in range(n):
+        (d1, h1), (d2, h2) = lines[i], lines[(i + 1) % n]
+        pts.append(np.linalg.solve(np.array([d1, d2]), np.array([h1, h2])))
+    return np.array(pts)
+
+
+def body(c, th, hx, hy):
+    ct, st = math.cos(th), math.sin(th)
+    loc = np.array([[hx, hy], [-hx, hy], [-hx, -hy], [hx, -hy], [hx, hy]])
+    return loc @ np.array([[ct, st], [-st, ct]]) + c
+
+
+def clearance(o_p, r, c, th, hx, hy):
+    """Distance obstacle disc - robot rectangle (< 0: collision)."""
+    d = o_p - c
+    ct, st = math.cos(th), math.sin(th)
+    lx, ly = ct * d[0] + st * d[1], -st * d[0] + ct * d[1]
+    return math.hypot(max(abs(lx) - hx, 0.0), max(abs(ly) - hy, 0.0)) - r
+
+
+# ---------------- simulation ----------------
+def simulate(cfg, goal, t_max, noise, seed):
+    from lipm_model import create_lipm_ocp
+
+    N, NO = cfg.simulation.N_horizon, cfg.obstacles.N_OBS_MAX
+    kind, k_safe = cfg.obstacles.margin_kind, cfg.obstacles.safety_factor
+    nub = 8 + 3 * NO
+    hx, hy = cfg.robot.off_x, cfg.robot.off_y
+    w = math.sqrt(cfg.robot.g / cfg.robot.h_com)
+    hip = {0: (hx, hy), 1: (hx, -hy), 2: (-hx, hy), 3: (-hx, -hy)}   # LF RF LH RH
+    pairs = [(1, 2), (0, 3)]
+    rng = np.random.default_rng(seed)
+
+    obstacles = [Obstacle(i, cfg.obstacles.pos_uncertainty, cfg.obstacles.vel_uncertainty)
+                 for i in (cfg.obstacles.instances or [])]
+    if len(obstacles) > NO:
+        raise SystemExit(f"{len(obstacles)} obstacles but N_OBS_MAX = {NO}")
+
+    export = os.path.join(tempfile.gettempdir(), "sim_animate_ocp")
+    os.makedirs(export, exist_ok=True)
+    cwd = os.getcwd()
+    os.chdir(export)
+    solver = create_lipm_ocp(cfg=cfg, N=N, c_target=goal, theta_target=0.0, x_init=np.zeros(22),
+                             export_dir=os.path.join(export, "c_generated_code"))
+    os.chdir(cwd)
+    lbu0, ubu0 = np.array(solver.ocp.constraints.lbu, float), np.array(solver.ocp.constraints.ubu, float)
+    nb_branch = 4 + 3 * NO
+    ny, nyn = solver.ocp.cost.yref.size, solver.ocp.cost.yref_e.size
+
+    # robot state: c(2) theta c_dot(2) theta_dot p0(2) p1(2) t
+    stance = 1
+    x = np.zeros(11)
+    x[0:2] = cfg.robot.x_init
+    x[2] = cfg.robot.theta_init
+    x[6:8] = x[0:2] + hip[pairs[stance][0]]
+    x[8:10] = x[0:2] + hip[pairs[stance][1]]
+    u_init = np.zeros(2 * nub)
+    u_init[7] = u_init[nub + 7] = cfg.limits.dt_max / cfg.simulation.step_per_phase
+    x_prev, u_prev = [np.concatenate([x, x]) for _ in range(N + 1)], [u_init.copy() for _ in range(N)]
+    step_T = (cfg.limits.dt_min + cfg.limits.dt_max) / (2 * cfg.simulation.step_per_phase)
+    t_left, new_step, u0, t = step_T, False, u_init.copy(), 0.0
+    u0[4] = 0.5
+    frames, min_clear, reached, fails = [], 1e9, False, 0
+
+    while t < t_max:
+        dist_goal = np.linalg.norm(goal - x[0:2])
+        if dist_goal < cfg.simulation.goal_tolerance:
+            reached = True
+            break
+        slots = [o.params() for o in obstacles] + [GHOST] * (NO - len(obstacles))
+
+        # parameters, bounds and references (as mpcThreadLoop)
+        bearing = math.atan2(goal[1] - x[1], goal[0] - x[0])
+        th_path = bearing + math.pi if abs(math.remainder(bearing - x[2], 2 * math.pi)) > math.pi / 2 else bearing
+        w_path = cfg.heading.path_weight if dist_goal > cfg.heading.blend_dist[0] else 0.0
+        x[10] = 0.0
+        x0 = np.concatenate([x, x])
+        solver.set(0, "lbx", x0)
+        solver.set(0, "ubx", x0)
+        for kk in range(N + 1):
+            pp = pairs[(1 - stance + kk) % 2]
+            p = [*hip[pp[0]], *hip[pp[1]]]
+            for s in slots:
+                p += s
+            solver.set(kk, "p", np.array(p + [1.0 - w_path, th_path]))
+        lbu, ubu = lbu0.copy(), ubu0.copy()
+        lbu[3] = ubu[3] = lbu[3 + nb_branch] = ubu[3 + nb_branch] = max(t_left, 1e-3)
+        solver.constraints_set(0, "lbu", lbu)
+        solver.constraints_set(0, "ubu", ubu)
+        yref, yref_e = np.zeros(ny), np.zeros(nyn)
+        yref[0:2] = yref[17:19] = goal
+        yref_e[0:2] = yref_e[6:8] = goal
+        for kk in range(N):
+            solver.cost_set(kk, "yref", yref)
+        solver.cost_set(N, "yref", yref_e)
+
+        # warm start (as setWarmStart): previous plan, shifted after a touchdown, hyperplanes towards the obstacles
+        shift = 1 if new_step else 0
+        new_step = False
+        t_node = [0.0, 0.0]
+        for kk in range(N):
+            xp, up = x_prev[min(kk + shift, N)], u_prev[min(kk + shift, N - 1)]
+            ug, xg = np.zeros(2 * nub), xp.copy()
+            pp = pairs[(1 - stance + kk) % 2]
+            for br in range(2):
+                ix, iu = 11 * br, nub * br
+                c = xp[ix:ix + 2]
+                ct, st = math.cos(xp[ix + 2]), math.sin(xp[ix + 2])
+                hips = [c + np.array([ct * hip[f][0] - st * hip[f][1], st * hip[f][0] + ct * hip[f][1]]) for f in pp]
+                ug[iu:iu + 2], ug[iu + 2:iu + 4], ug[iu + 4] = hips[0], hips[1], 0.5
+                ug[iu + 7] = max(t_left, 1e-3) if kk == 0 else up[iu + 7]
+                for i, s in enumerate(slots):
+                    y0, v0 = np.array(s[0:2]), np.array(s[5:7])
+                    tt = t_node[br]
+                    tgt = y0 + v0 * tt if br == 1 else y0
+                    cands = [c, hips[0], hips[1]]
+                    j = int(np.argmin([np.linalg.norm(tgt - q) for q in cands]))
+                    a = (tgt - cands[j]) / (np.linalg.norm(tgt - cands[j]) + 1e-5)
+                    if br == 1:
+                        u0_obs = -(a @ v0) + s[7]      # set of the whole step, as lipm_model.py
+                        m = k_safe * (s[2] + max(margin(kind, u0_obs, tt, s[3], s[4]),
+                                                 margin(kind, u0_obs, tt + ug[iu + 7], s[3], s[4])))
+                    else:
+                        m = k_safe * s[2]
+                    b = m + 0.5 * max(a @ (y0 - cands[j]) - m, 0.0) - a @ y0
+                    ug[iu + 8 + 3 * i: iu + 11 + 3 * i] = [a[0], a[1], b]
+                xg[ix + 10] = t_node[br]
+                t_node[br] += ug[iu + 7]
+            if kk == 0:
+                ug[0:8] = ug[nub:nub + 8]
+            else:
+                solver.set(kk, "x", xg)
+            solver.set(kk, "u", ug)
+        solver.set(N, "x", xg)
+
+        status = solver.solve()
+        if status in (0, 2):
+            x_prev = [solver.get(kk, "x") for kk in range(N + 1)]
+            u_prev = [solver.get(kk, "u") for kk in range(N)]
+            u0 = u_prev[0].copy()
+            last_ok = True
+        else:                    # as the controller: keep the last good plan, restart the warm start
+            fails += 1
+            last_ok = False
+            x_prev = [np.concatenate([x, x]) for _ in range(N + 1)]
+            u_prev = [u_init.copy() for _ in range(N)]
+
+        frames.append(dict(
+            t=t, robot=x[0:3].copy(), status=status, ms=solver.get_stats("time_tot") * 1e3,
+            obs=[(o.p.copy(), o.v.copy()) for o in obstacles],
+            opti=np.array([xx[[0, 1, 2]] for xx in x_prev]), pess=np.array([xx[[11, 12, 13]] for xx in x_prev]),
+            # pessimistic set of node k: whole step k, [t0 + x[10], t0 + x[10] + dt] (lipm_model.py)
+            t_start=[x_prev[kk][21] for kk in range(N)],
+            t_set=[x_prev[kk][21] + u_prev[kk][nub + 7] for kk in range(N)]))
+
+        # apply DT_SUB of the step: LIPM of the OCP with the CoP of u0, obstacles move
+        h = min(DT_SUB, t_left)
+        c, cd, th, thd = x[0:2].copy(), x[3:5].copy(), x[2], x[5]
+        p0, p1 = x[6:8], x[8:10]
+        cop = p0 + u0[4] * (p1 - p0)
+        tau = 0.0
+        while tau < h - 1e-9:
+            dt = min(H_SIM, h - tau)
+            tau += dt
+            ch, sh = math.cosh(w * tau), math.sinh(w * tau)
+            c_tau = ch * c + sh / w * cd + (1 - ch) * cop
+            for o in obstacles:
+                o.update(dt, c_tau)
+                min_clear = min(min_clear, clearance(o.p, o.r, c_tau, th + thd * tau, hx, hy))
+        ch, sh = math.cosh(w * h), math.sinh(w * h)
+        F = cfg.robot.m * w**2 * (c - cop)
+        f0, f1 = np.array([u0[5] * F[0], u0[6] * F[1]]), np.array([(1 - u0[5]) * F[0], (1 - u0[6]) * F[1]])
+        tau_z = ((p0[0] - c[0]) * f0[1] - (p0[1] - c[1]) * f0[0] + (p1[0] - c[0]) * f1[1] - (p1[1] - c[1]) * f1[0])
+        x[0:2] = ch * c + sh / w * cd + (1 - ch) * cop
+        x[3:5] = w * sh * c + ch * cd - w * sh * cop
+        x[2] = th + thd * h
+        x[5] = float(np.clip(thd + h / cfg.robot.Iz * tau_z, -1.5, 1.5))
+        t += h
+        t_left -= h
+        if t_left <= 1e-9:       # touchdown: swing feet on the footholds of the last solve
+            x[6:10] = u0[0:4]
+            stance = 1 - stance
+            if last_ok:
+                step_T = float(np.clip(u_prev[1][7], cfg.limits.dt_min, cfg.limits.dt_max))
+            t_left, new_step = step_T, True
+            if noise > 0:
+                x[0:2] += rng.normal(0.0, noise, 2)
+                x[3:5] += rng.normal(0.0, 2 * noise, 2)
+
+    print(f"\n{kind}, k = {k_safe}: {'GOAL in %.1f s' % t if reached else 'goal NOT reached (%.0f s)' % t_max}, "
+          f"min clearance {min_clear:+.3f} m{'  COLLISION' if min_clear < 0 else ''}, failed solves {fails}, "
+          f"mean solve {np.mean([f['ms'] for f in frames]):.1f} ms")
+    return frames, obstacles
+
+
+# ---------------- animation ----------------
+def animate(cfg, goal, frames, obstacles, speed, save):
+    import matplotlib.pyplot as plt
+    from matplotlib.animation import FuncAnimation
+
+    kind, k = cfg.obstacles.margin_kind, cfg.obstacles.safety_factor
+    hx, hy = cfg.robot.off_x, cfg.robot.off_y
+    allp = np.vstack([f["robot"][None, :2] for f in frames] + [o[0][None] for f in frames for o in f["obs"]] + [goal[None]])
+    lo, hi = allp.min(0) - 0.8, allp.max(0) + 0.8
+
+    fig, ax = plt.subplots(figsize=(8, 7))
+    ax.set_aspect("equal")
+    ax.set_xlim(lo[0], hi[0])
+    ax.set_ylim(lo[1], hi[1])
+    ax.grid(alpha=0.3)
+    ax.set_xlabel("x [m]")
+    ax.set_ylabel("y [m]")
+    ax.plot(*goal, "k*", ms=14)
+    trail, = ax.plot([], [], color="0.5", lw=1)
+    robot, = ax.plot([], [], color="k", lw=2)
+    opti, = ax.plot([], [], "-o", color="#2563d9", ms=3, lw=1.5, label="optimistic plan")
+    pess, = ax.plot([], [], "-o", color="#13915e", ms=3, lw=1.5, label="pessimistic plan")
+    opti_b = [ax.plot([], [], color="#2563d9", lw=0.7, alpha=0.5)[0] for _ in frames[0]["opti"][1:]]
+    pess_b = [ax.plot([], [], color="#13915e", lw=0.7, alpha=0.5)[0] for _ in frames[0]["pess"][1:]]
+    N = len(frames[0]["t_set"])
+    obs_art = []
+    for i, o in enumerate(obstacles):
+        disc = plt.Circle((0, 0), o.r, color="#d23c32", alpha=0.85, zorder=5)
+        ax.add_patch(disc)
+        opt_disc = plt.Circle((0, 0), k * o.r_ocp, fill=False, ls="--", color="#d23c32", lw=1,
+                              label="obstacle for the optimistic branch (k r)" if i == 0 else None)
+        ax.add_patch(opt_disc)
+        sets = [ax.plot([], [], color="#e08a1e", lw=1, alpha=0.9 - 0.6 * kk / N,
+                        label="pessimistic set of each step" if i == 0 and kk == 0 else None)[0]
+                for kk in range(N)]
+        pred, = ax.plot([], [], "o", mfc="none", color="#d23c32", ms=5,
+                        label="predicted obstacle y0 + v0 t" if i == 0 else None)
+        otrail, = ax.plot([], [], color="#d23c32", lw=0.8, alpha=0.5)
+        obs_art.append((disc, opt_disc, sets, pred, otrail))
+    ax.legend(loc="upper left", fontsize=8, framealpha=0.85)
+    title = ax.set_title("")
+
+    def draw(i):
+        f = frames[i]
+        c, th = f["robot"][:2], f["robot"][2]
+        trail.set_data([g["robot"][0] for g in frames[:i + 1]], [g["robot"][1] for g in frames[:i + 1]])
+        cl = min([clearance(p, o.r, c, th, hx, hy) for (p, _), o in zip(f["obs"], obstacles)], default=np.inf)
+        robot.set_data(*body(c, th, hx, hy).T)
+        robot.set_color("#c62828" if cl < 0 else "k")
+        opti.set_data(f["opti"][:, 0], f["opti"][:, 1])
+        pess.set_data(f["pess"][:, 0], f["pess"][:, 1])
+        for ln, q in zip(opti_b, f["opti"][1:]):
+            ln.set_data(*body(q[:2], q[2], hx, hy).T)
+        for ln, q in zip(pess_b, f["pess"][1:]):
+            ln.set_data(*body(q[:2], q[2], hx, hy).T)
+        for (p, v), o, (disc, opt_disc, sets, pred, otrail) in zip(f["obs"], obstacles, obs_art):
+            disc.center = opt_disc.center = p
+            for ln, t0, ts in zip(sets, f["t_start"], f["t_set"]):
+                P = set_polygon(kind, k, o, p, v, t0, ts)
+                ln.set_data(np.r_[P[:, 0], P[0, 0]], np.r_[P[:, 1], P[0, 1]])
+            pred.set_data([p[0] + v[0] * ts for ts in f["t_set"]], [p[1] + v[1] * ts for ts in f["t_set"]])
+            otrail.set_data([g["obs"][obstacles.index(o)][0][0] for g in frames[:i + 1]],
+                            [g["obs"][obstacles.index(o)][0][1] for g in frames[:i + 1]])
+        title.set_text(f"{kind}, k = {k}   t = {f['t']:5.2f} s   clearance {cl:+.2f} m   "
+                       f"solver status {f['status']}   {f['ms']:.0f} ms")
+        title.set_color("#c62828" if cl < 0 else "k")
+        return []
+
+    anim = FuncAnimation(fig, draw, frames=len(frames), interval=DT_SUB * 1000 / speed, repeat=True)
+    if save:
+        print(f"writing {save} ...")
+        anim.save(save, writer="pillow", fps=int(round(speed / DT_SUB)))
+    plt.show()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--goal", type=float, nargs=2, default=[1.0, 0.2], metavar=("X", "Y"))
+    ap.add_argument("--t-max", type=float, default=30.0, help="s of simulation at most")
+    ap.add_argument("--noise", type=float, default=0.0, help="m, std of the CoM tracking error at each touchdown")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--speed", type=float, default=1.0, help="playback speed (0.5 = half speed)")
+    ap.add_argument("--save", default=None, help="also write the animation to this .gif")
+    ap.add_argument("--config", default=os.path.join(HERE, "..", "config", "config.yaml"))
+    args = ap.parse_args()
+
+    cfg = Cfg(yaml.safe_load(open(args.config)))
+    goal = np.array(args.goal)
+    frames, obstacles = simulate(cfg, goal, args.t_max, args.noise, args.seed)
+    animate(cfg, goal, frames, obstacles, args.speed, args.save)
+
+
+if __name__ == "__main__":
+    main()

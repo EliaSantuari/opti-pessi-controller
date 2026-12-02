@@ -25,6 +25,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import faulthandler
 import time
 
 import numpy as np
@@ -45,6 +46,9 @@ SCENARIOS = {
     # G: walks parallel to the lane of the robot (y = 0.9, towards -x); when the robot CoM is closer than d_trig it lunges at the robot for
     # t_lunge s (desired velocity v_max towards the robot, |dv/dt| <= a_max), then goes on straight: the worst case
     # the pessimistic set is made for
+    # S1: scenario 1 of Leonardelli's paper: static obstacle, start (-0.8, -0.5), goal (1.0, 0.2)
+    "S1": dict(name="paper S1 static", goal=(1.0, 0.2), robot_start=(-0.8, -0.5), type="static", pos=(0.1, 1.0),
+               speeds=(0.0,)),
     "G": dict(name="ambush", goal=(4.0, 0.0), type="ambush", start=(4.0, 0.9), d_trig=1.5, t_lunge=2.0,
               speeds=(0.4, 0.6, 0.8)),
     # H: crossing like A (x = 2, towards -y); when the robot CoM is closer than d_trig it lunges at the robot
@@ -53,6 +57,7 @@ SCENARIOS = {
 }
 R_OBS, V_MAX_OBS, A_MAX_OBS = 0.2, 1.0, 1.0
 T_MAX = 40.0
+RUN_WALL_MAX = 600.0     # s of wall-clock time per run before it is stopped as stuck
 DT_SUB = 0.03            # s, the MPC solves again every DT_SUB (the controller solves continuously)
 VERBOSE = bool(int(os.environ.get("CLT_VERBOSE", "0")))
 
@@ -68,6 +73,12 @@ def load_cfg(variant):
         raw = yaml.safe_load(f)
     raw = copy.deepcopy(raw)
     raw["obstacles"]["margin_kind"] = variant
+    if os.environ.get("CLT_POS_UNC"):               # m added to the radius seen by the OCP (as the controller)
+        raw["obstacles"]["pos_uncertainty"] = float(os.environ["CLT_POS_UNC"])
+    if os.environ.get("CLT_MAX_ITER"):              # SQP iterations per solve (controller: simulation.max_iter)
+        raw["simulation"]["max_iter"] = int(os.environ["CLT_MAX_ITER"])
+    if os.environ.get("CLT_SAFETY_FACTOR"):         # e.g. CLT_SAFETY_FACTOR=1.0 as in Leonardelli's paper
+        raw["obstacles"]["safety_factor"] = float(os.environ["CLT_SAFETY_FACTOR"])
     return raw, DictToObject(raw)
 
 
@@ -162,7 +173,17 @@ class AmbushObs:
         return self.p.copy(), self.v.copy()
 
 
+class StaticObs:
+    def __init__(self, pos):
+        self.p = np.array(pos, float)
+
+    def state(self, t):
+        return self.p.copy(), np.zeros(2)
+
+
 def make_obstacle(sc, speed):
+    if sc["type"] == "static":
+        return StaticObs(sc["pos"])
     if sc["type"] == "ambush":
         return AmbushObs(sc["start"], speed, sc["d_trig"], sc["t_lunge"], V_MAX_OBS, A_MAX_OBS,
                          sc.get("dir", (-1.0, 0.0)))
@@ -235,12 +256,18 @@ def worker(variant, scen_keys, reps, noise, seed, out_json, export_root, record=
         speeds = sc["speeds"] if speed_idx is None else [sc["speeds"][speed_idx]]
         for speed in speeds:
             for rep in range(reps):
+                # STUCK RUN: Python stack in the worker log after 300 s, run stopped after RUN_WALL_MAX s
+                faulthandler.dump_traceback_later(300, exit=False)
+                wall0 = time.perf_counter()
+                stuck = False
                 obs_model = make_obstacle(sc, speed)
                 t_shift = rng.uniform(-0.3, 0.3) if reps > 1 else 0.0     # start of the obstacle not always the same
                 stance = 1
                 x = np.zeros(11)
-                x[6:8] = hip_off[pairs[stance][0]]
-                x[8:10] = hip_off[pairs[stance][1]]
+                x0_xy = np.array(sc.get("robot_start", (0.0, 0.0)))   # "start" of G/H is the OBSTACLE start
+                x[0:2] = x0_xy
+                x[6:8] = x0_xy + hip_off[pairs[stance][0]]
+                x[8:10] = x0_xy + hip_off[pairs[stance][1]]
                 x_prev = [np.concatenate([x, x]) for _ in range(N + 1)]
                 u_init = np.zeros(2 * nub)
                 u_init[7] = u_init[nub + 7] = cfg.limits.dt_max / cfg.simulation.step_per_phase
@@ -262,11 +289,15 @@ def worker(variant, scen_keys, reps, noise, seed, out_json, export_root, record=
                 frames = []
 
                 while t < T_MAX:
+                    if time.perf_counter() - wall0 > RUN_WALL_MAX:
+                        stuck = True
+                        break
                     if hasattr(obs_model, "set_robot"):
                         obs_model.set_robot(x[0:2])
                         obs_model._advance(t + t_shift)
                     yo, vo = obs_model.state(t + t_shift)
-                    o = dict(x=yo[0], y=yo[1], r=R_OBS, vmax=V_MAX_OBS, amax=A_MAX_OBS,
+                    # radius seen by the OCP: true radius + pos_uncertainty (activeObstacles of the controller)
+                    o = dict(x=yo[0], y=yo[1], r=R_OBS + cfg.obstacles.pos_uncertainty, vmax=V_MAX_OBS, amax=A_MAX_OBS,
                              vx=vo[0], vy=vo[1], e_v=cfg.obstacles.vel_uncertainty, t0=0.0)
                     slots = [o] + [dict(x=15.0 + 2 * i, y=15.0, r=0.0, vmax=0.0, amax=1.0, vx=0.0, vy=0.0,
                                         e_v=0.0, t0=0.0) for i in range(1, NO)]
@@ -336,8 +367,9 @@ def worker(variant, scen_keys, reps, noise, seed, out_json, export_root, record=
                                 pt = cands[j]
                                 a = (tgt - pt) / (dd[j] + 1e-5)
                                 ref = np.array([s["x"], s["y"]])
-                                if pess:      # set at the end of node k (lipm_model.py)
-                                    m = k_safe * (s["r"] + obstacle_margin(kind, a[0], a[1], s, tt + ug[iu + 7]))
+                                if pess:      # set of the whole step k (lipm_model.py): max at its two ends
+                                    m = k_safe * (s["r"] + max(obstacle_margin(kind, a[0], a[1], s, tt),
+                                                               obstacle_margin(kind, a[0], a[1], s, tt + ug[iu + 7])))
                                 else:         # optimistic: obstacle standing still
                                     m = k_safe * s["r"]
                                 gap = a @ (ref - pt) - m
@@ -372,7 +404,12 @@ def worker(variant, scen_keys, reps, noise, seed, out_json, export_root, record=
                         r3 = lambda v: round(float(v), 3)
                         frames.append([r3(t), r3(x[0]), r3(x[1]), r3(x[2]), r3(yo[0]), r3(yo[1]), r3(vo[0]), r3(vo[1]),
                                        [[r3(xx[0]), r3(xx[1]), r3(xx[10])] for xx in x_prev],
-                                       [[r3(xx[11]), r3(xx[12])] for xx in x_prev]])
+                                       [[r3(xx[11]), r3(xx[12])] for xx in x_prev],
+                                       # full plan of this solve (status, X, U) and robot state at the solve,
+                                       # for the constraint check of the animation / analysis scripts
+                                       int(status), [[round(float(v), 5) for v in xx] for xx in x_prev],
+                                       [[round(float(v), 5) for v in uu] for uu in u_prev],
+                                       [round(float(v), 5) for v in x], r3(t_left)])
 
                     # ---- apply DT_SUB of the step: LIPM of the OCP (the MPC solves again mid-step) ----
                     h = min(DT_SUB, t_left)
@@ -422,7 +459,8 @@ def worker(variant, scen_keys, reps, noise, seed, out_json, export_root, record=
                                   f"obs=({yo[0]:+.2f},{yo[1]:+.2f}) fails={fails}", flush=True)
 
                 P = np.array(path)
-                results.append(dict(
+                faulthandler.cancel_dump_traceback_later()
+                results.append(dict(stuck=stuck,
                     variant=variant, scenario=sk, speed=speed, rep=rep,
                     reached=reached, collided=collided, time=t if reached else float("nan"),
                     path_len=float(np.sum(np.linalg.norm(np.diff(P, axis=0), axis=1))),
@@ -433,8 +471,10 @@ def worker(variant, scen_keys, reps, noise, seed, out_json, export_root, record=
                     frames=frames,
                     params=dict(kind=kind, k_safe=k_safe, r=R_OBS, vmax=V_MAX_OBS, amax=A_MAX_OBS,
                                 off_x=off_x, off_y=off_y, goal=list(goal), step_nom=step_nom)))
+                with open(out_json, "w") as f:     # after every run: partial results survive a stuck solver
+                    json.dump(results, f)
                 print(f"[{variant:11s}] {sk} v={speed:.1f} rep={rep}: "
-                      f"{'GOAL' if reached else 'TIMEOUT'} t={t:5.1f}s clear={min_clear:+.2f} m "
+                      f"{'GOAL' if reached else ('STUCK' if stuck else 'TIMEOUT')} t={t:5.1f}s clear={min_clear:+.2f} m "
                       f"{'COLLISION ' if collided else ''}fails={fails}", flush=True)
 
     with open(out_json, "w") as f:
@@ -545,16 +585,16 @@ def main():
             cmd.append("--record")
         if args.speed_index is not None:
             cmd += ["--speed-index", str(args.speed_index)]
-        log = open(os.path.join(out, f"codegen_{v}.log"), "w")
-        procs.append((v, wj, log, subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=log, text=True)))
+        # output of each worker to its own file (a shared pipe blocked the workers not read yet)
+        log = open(os.path.join(out, f"worker_{v}.log"), "w")
+        procs.append((v, wj, log, subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, text=True)))
     for v, wj, log, proc in procs:
-        for line in proc.stdout:
-            if line.startswith("["):
-                print(line, end="", flush=True)
-            else:
-                log.write(line)
         proc.wait()
         log.close()
+        with open(log.name) as f:
+            for line in f:
+                if line.startswith("["):
+                    print(line, end="")
         if proc.returncode != 0:
             sys.exit(f"variant {v} failed, see {log.name}")
         with open(wj) as f:

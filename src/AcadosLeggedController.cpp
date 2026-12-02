@@ -575,7 +575,8 @@ void AcadosLeggedController::setWarmStart(const std::vector<double>& x0, const G
     // the line touches the obstacle set (radius + margin) or sits halfway in the gap if the robot is outside of it
     const std::string& kind = cfg_.margin_kind;
     const double k_safe = cfg_.safety_factor;
-    auto hyperplaneGuess = [&kind, k_safe](const double c[2], const double hips[4], const ObstacleState& o, bool pessimistic, double t) {
+    auto hyperplaneGuess = [&kind, k_safe](const double c[2], const double hips[4], const ObstacleState& o, bool pessimistic,
+                                           double t_start, double t) {
         // pessimistic: towards the nominal position y0 + v0 t, optimistic: towards y0
         const double tx = pessimistic ? o.x + o.vx * t : o.x;
         const double ty = pessimistic ? o.y + o.vy * t : o.y;
@@ -593,8 +594,9 @@ void AcadosLeggedController::setWarmStart(const std::vector<double>& x0, const G
         const double norm = best_dist + 1e-5;
         const double ax = (tx - pt[0]) / norm;
         const double ay = (ty - pt[1]) / norm;
-        // same margin as model constraints of lipm_model.py
-        const double m = k_safe * (o.radius + (pessimistic ? obstacleMargin(kind, ax, ay, o, t) : 0.0));
+        // same margin as model constraints of lipm_model.py: set of the whole step, max of the margin at its two ends
+        const double m = k_safe * (o.radius + (pessimistic ? std::max(obstacleMargin(kind, ax, ay, o, t_start),
+                                                                      obstacleMargin(kind, ax, ay, o, t)) : 0.0));
         const double gap = ax * (o.x - pt[0]) + ay * (o.y- pt[1]) - m;  // robot point - border of the set
         const double b = m + 0.5 * std::max(gap, 0.0) - (ax * o.x + ay * o.y);
         return std::array<double, 3>{ax, ay, b};
@@ -633,9 +635,10 @@ void AcadosLeggedController::setWarmStart(const std::vector<double>& x0, const G
             u_guess[iu + 7] = (k == 0) ? std::max(gait.timeLeft(), 1e-3) : u_prev[iu + 7];  // node 0: dt fixed to the time left
 
             for(int i = 0; i < n_obs_max_; ++i){
-                // pessimistic: set at the END of node k, as the constraint of lipm_model.py (Leonardelli eq. 22-23)
-                const double t_set = obstacles[i].t0 + t_node[br] + (br == 1 ? u_guess[iu + 7] : 0.0);
-                const auto ab = hyperplaneGuess(c, hips, obstacles[i], br == 1, t_set);
+                // pessimistic: set of the whole step k [t_start, t_set], as the constraint of lipm_model.py
+                const double t_start = obstacles[i].t0 + t_node[br];
+                const double t_set = t_start + (br == 1 ? u_guess[iu + 7] : 0.0);
+                const auto ab = hyperplaneGuess(c, hips, obstacles[i], br == 1, t_start, t_set);
                 u_guess[iu + 8 + 3 * i + 0] = ab[0];
                 u_guess[iu + 8 + 3 * i + 1] = ab[1];
                 u_guess[iu + 8 + 3 * i + 2] = ab[2];

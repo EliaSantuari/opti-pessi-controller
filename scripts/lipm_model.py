@@ -386,10 +386,13 @@ def create_lipm_ocp(
             t0_obs = p_sym_local[idx_p+8]
 
             if is_pessimistic:
-                # Set at the END of the step (Leonardelli eq. 22-23: r_{i+1} = r + v_max sum_{j<=i} dt_j): the robot at
-                # the end (and in the middle) of step i must be outside it. It contains the sets of the whole step
-                t_obs = t0_obs + x_curr[10] + dt_step
-                margin_obs = r_obs + obstacle_margin(margin_kind, a, v0_obs, t_obs, v_max_obs, a_max_obs, e_v_obs)
+                # set of the WHOLE step [t_start, t_end]: margin convex in t -> max at the two ends
+                # (= end of step for leonardelli, monotone; not for support when the obstacle moves away)
+                t_start = t0_obs + x_curr[10]
+                t_end = t_start + dt_step
+                margin_obs = r_obs + cs.fmax(
+                    obstacle_margin(margin_kind, a, v0_obs, t_start, v_max_obs, a_max_obs, e_v_obs),
+                    obstacle_margin(margin_kind, a, v0_obs, t_end, v_max_obs, a_max_obs, e_v_obs))
             else:
                 margin_obs = r_obs
 
@@ -453,42 +456,38 @@ def create_lipm_ocp(
     # We have the soft constraint on the velocities (3) and on the distance from current and next step to hip
 
     # For collision of corners (eq_s) and feet collision (eq_p)
-    # 1) Hip-foot distance
-    idxsh_branch = [0, 1, 2, 3]
-
-    # 2) For each obstacle compute its index
-    for i in range(cfg.obstacles.N_OBS_MAX):
-        # First 6 values are lh_robot, each obs adds 8 eqns
-        base_idx = 6 + (N_OBS_EQ * i)
-
-        # Make eq_s soft (4 indeces: base+1, base+2, base+3, base+4)
-        idxsh_branch.extend([base_idx+1, base_idx+2, base_idx+3, base_idx+4])
-        # Make sodt eq_p (2 indeces: base+5, base+6)
-        idxsh_branch.extend([base_idx+5, base_idx+6])
-        # Make soft the mid-step corners (base+7 ... base+10)
-        idxsh_branch.extend([base_idx+7, base_idx+8, base_idx+9, base_idx+10])
-        # eq_norm_a (base_idx) and eq_obs (base_idx+11) remain HARD
-
-    # 3) Local velocities
-    # After the 6 robot eqns and (N_OBS_EQ*N_max) obs eqns
-    vel_idx = 6 + (N_OBS_EQ * cfg.obstacles.N_OBS_MAX)
-    idxsh_branch.extend([vel_idx, vel_idx+1])
-
-    # Unify opt and pes
+    # obstacles.hard_corners (config.yaml): true -> the robot corners (end and middle of the step) are HARD at the
+    # nodes 1..N-1, as eq_norm_a and eq_obs; false -> soft as before. Feet always soft.
+    # Node 0 always soft: the step in progress is almost fixed (x0, dt = time left, stance feet), only the CoP can
+    # change -> a hard constraint there makes the QP infeasible as soon as the step in progress gets close to the set
+    hard_corners = bool(getattr(cfg.obstacles, "hard_corners", False))
+    SOFT_ALL = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]    # base+1..4 corners end of step, base+5..6 feet, base+7..10 corners middle
+    soft_obs_offsets = [5, 6] if hard_corners else SOFT_ALL
     n_h_branc = 8 + (N_OBS_EQ * cfg.obstacles.N_OBS_MAX) # Total constraint number for each branch
-    idxsh_total = idxsh_branch + [i + n_h_branc for i in idxsh_branch]
+
+    def soft_layout(obs_offsets):
+        """idxsh of both branches and penalties of one branch for the obstacle equations in obs_offsets."""
+        # 1) Hip-foot distance
+        idx = [0, 1, 2, 3]
+        # 2) Obstacles: first 6 values are lh_robot, each obs adds N_OBS_EQ eqns
+        #    eq_norm_a (base_idx) and eq_obs (base_idx+11) always HARD
+        for i in range(cfg.obstacles.N_OBS_MAX):
+            base_idx = 6 + (N_OBS_EQ * i)
+            idx.extend([base_idx + j for j in obs_offsets])
+        # 3) Local velocities, after the 6 robot eqns and (N_OBS_EQ*N_max) obs eqns
+        vel_idx = 6 + (N_OBS_EQ * cfg.obstacles.N_OBS_MAX)
+        idx.extend([vel_idx, vel_idx+1])
+        # Z: quadratic penalty - z: linear penalty, [4x Kinematic] + [collision] + [2x velocities]
+        n_soft_collision = len(obs_offsets) * cfg.obstacles.N_OBS_MAX
+        w = dict(Zu=[1e4]*4 + [1e4]*n_soft_collision + [1e3]*2, zu=[1e3]*4 + [1e3]*n_soft_collision + [1e2]*2,
+                 Zl=[0.0]*4 + [0.0]*n_soft_collision + [1e3]*2, zl=[0.0]*4 + [0.0]*n_soft_collision + [1e2]*2)
+        # Unify opt and pes
+        return idx + [i + n_h_branc for i in idx], w
+
+    idxsh_total, w_sh = soft_layout(soft_obs_offsets)        # nodes 1..N-1
+    idxsh_total_0, w_sh_0 = soft_layout(SOFT_ALL)            # node 0
     ocp.constraints.idxsh = np.array(idxsh_total)
-
-
-    # Soft constraints on non linear constraints
-    # Z: quadratic penalty - z: linear penalty
-    # [4x Kinematic] + [7x Collision] + [2x velocities]
-    n_soft_collision = 10 * cfg.obstacles.N_OBS_MAX
-
-    Zu_sh_branch = [1e4]*4 + [1e4]*n_soft_collision + [1e3]*2
-    zu_sh_branch = [1e3]*4 + [1e3]*n_soft_collision + [1e2]*2
-    Zl_sh_branch = [0.0]*4 + [0.0]*n_soft_collision + [1e3]*2
-    zl_sh_branch = [0.0]*4 + [0.0]*n_soft_collision + [1e2]*2
+    Zu_sh_branch, zu_sh_branch, Zl_sh_branch, zl_sh_branch = w_sh["Zu"], w_sh["zu"], w_sh["Zl"], w_sh["zl"]
 
     # These are the weights for the limits (upper and lower) of soft constraints
     # softening only the weight on theta_dot
@@ -504,15 +503,15 @@ def create_lipm_ocp(
     ocp.cost.zl = np.array(zl_sbx + zl_sh_branch + zl_sh_branch)
 
     # Node 0 soft weights (states are fixed, only nonlinear active)
-    ocp.cost.Zu_0 = np.array(Zu_sh_branch + Zu_sh_branch)
-    ocp.cost.zu_0 = np.array(zu_sh_branch + zu_sh_branch)
-    ocp.cost.Zl_0 = np.array(Zl_sh_branch + Zl_sh_branch)
-    ocp.cost.zl_0 = np.array(zl_sh_branch + zl_sh_branch)
+    ocp.cost.Zu_0 = np.array(w_sh_0["Zu"] + w_sh_0["Zu"])
+    ocp.cost.zu_0 = np.array(w_sh_0["zu"] + w_sh_0["zu"])
+    ocp.cost.Zl_0 = np.array(w_sh_0["Zl"] + w_sh_0["Zl"])
+    ocp.cost.zl_0 = np.array(w_sh_0["zl"] + w_sh_0["zl"])
 
 
     # Soft constraints on state limits
     # Skip the first 8 decoupling eqns for node 0
-    ocp.constraints.idxsh_0 = np.array([i + 8 for i in idxsh_total])
+    ocp.constraints.idxsh_0 = np.array([i + 8 for i in idxsh_total_0])
     # theta_dot is now index 0 for op and 2 for pe
     ocp.constraints.idxsbx = np.array([0, 2])
 
