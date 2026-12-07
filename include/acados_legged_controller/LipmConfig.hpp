@@ -48,8 +48,10 @@ struct LipmConfig {
     double g;               // m/s^2
     double m;               // kg
     double Iz;              // kg/m^2
-    double off_x;           // m
-    double off_y;           // m
+    double off_x;           // m, hips
+    double off_y;           // m, hips
+    double body_half_length;    // m, body box of the obstacle constraints (lipm_model.py corners)
+    double body_half_width;     // m
 
     // limits
     double dt_min;                      // sec
