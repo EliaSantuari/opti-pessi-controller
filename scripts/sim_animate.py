@@ -128,6 +128,11 @@ def body(c, th, hx, hy):
     return loc @ np.array([[ct, st], [-st, ct]]) + c
 
 
+def body_size(cfg):
+    """Half sizes of the body box of the obstacle constraints (lipm_model.py corners), not the hips."""
+    return (getattr(cfg.robot, "body_half_length", cfg.robot.off_x), getattr(cfg.robot, "body_half_width", cfg.robot.off_y))
+
+
 def clearance(o_p, r, c, th, hx, hy):
     """Distance obstacle disc - robot rectangle (< 0: collision)."""
     d = o_p - c
@@ -143,7 +148,8 @@ def simulate(cfg, goal, t_max, noise, seed):
     N, NO = cfg.simulation.N_horizon, cfg.obstacles.N_OBS_MAX
     kind, k_safe = cfg.obstacles.margin_kind, cfg.obstacles.safety_factor
     nub = 8 + 3 * NO
-    hx, hy = cfg.robot.off_x, cfg.robot.off_y
+    hx, hy = cfg.robot.off_x, cfg.robot.off_y     # hips (kinematics)
+    bx, by = body_size(cfg)       # body box of the obstacle constraints (collision check)
     w = math.sqrt(cfg.robot.g / cfg.robot.h_com)
     hip = {0: (hx, hy), 1: (hx, -hy), 2: (-hx, hy), 3: (-hx, -hy)}   # LF RF LH RH
     pairs = [(1, 2), (0, 3)]
@@ -240,7 +246,8 @@ def simulate(cfg, goal, t_max, noise, seed):
                                                  margin(kind, u0_obs, tt + ug[iu + 7], s[3], s[4])))
                     else:
                         m = k_safe * s[2]
-                    b = m + 0.5 * max(a @ (y0 - cands[j]) - m, 0.0) - a @ y0
+                    body_front = max(a @ q for q in body(c, xp[ix + 2], bx, by)[:4])    # body corner closest to the set
+                    b = m + 0.5 * max(a @ y0 - body_front - m, 0.0) - a @ y0
                     ug[iu + 8 + 3 * i: iu + 11 + 3 * i] = [a[0], a[1], b]
                 xg[ix + 10] = t_node[br]
                 t_node[br] += ug[iu + 7]
@@ -284,7 +291,7 @@ def simulate(cfg, goal, t_max, noise, seed):
             c_tau = ch * c + sh / w * cd + (1 - ch) * cop
             for o in obstacles:
                 o.update(dt, c_tau)
-                min_clear = min(min_clear, clearance(o.p, o.r, c_tau, th + thd * tau, hx, hy))
+                min_clear = min(min_clear, clearance(o.p, o.r, c_tau, th + thd * tau, bx, by))
         ch, sh = math.cosh(w * h), math.sinh(w * h)
         F = cfg.robot.m * w**2 * (c - cop)
         f0, f1 = np.array([u0[5] * F[0], u0[6] * F[1]]), np.array([(1 - u0[5]) * F[0], (1 - u0[6]) * F[1]])
@@ -317,7 +324,7 @@ def animate(cfg, goal, frames, obstacles, speed, save):
     from matplotlib.animation import FuncAnimation
 
     kind, k = cfg.obstacles.margin_kind, cfg.obstacles.safety_factor
-    hx, hy = cfg.robot.off_x, cfg.robot.off_y
+    hx, hy = body_size(cfg)       # body box of the obstacle constraints
     allp = np.vstack([f["robot"][None, :2] for f in frames] + [o[0][None] for f in frames for o in f["obs"]] + [goal[None]])
     lo, hi = allp.min(0) - 0.8, allp.max(0) + 0.8
 

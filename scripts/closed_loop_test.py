@@ -77,6 +77,12 @@ def load_cfg(variant):
         raw["obstacles"]["pos_uncertainty"] = float(os.environ["CLT_POS_UNC"])
     if os.environ.get("CLT_MAX_ITER"):              # SQP iterations per solve (controller: simulation.max_iter)
         raw["simulation"]["max_iter"] = int(os.environ["CLT_MAX_ITER"])
+    if os.environ.get("CLT_CORNER_PENALTY"):        # linear slack weight of the robot corners (obstacles.corner_penalty)
+        raw["obstacles"]["corner_penalty"] = float(os.environ["CLT_CORNER_PENALTY"])
+    if os.environ.get("CLT_HARD_CORNERS"):          # 0 | 1 (obstacles.hard_corners)
+        raw["obstacles"]["hard_corners"] = bool(int(os.environ["CLT_HARD_CORNERS"]))
+    if os.environ.get("CLT_HESSIAN"):               # GAUSS_NEWTON | EXACT (simulation.hessian_approx)
+        raw["simulation"]["hessian_approx"] = os.environ["CLT_HESSIAN"]
     if os.environ.get("CLT_SAFETY_FACTOR"):         # e.g. CLT_SAFETY_FACTOR=1.0 as in Leonardelli's paper
         raw["obstacles"]["safety_factor"] = float(os.environ["CLT_SAFETY_FACTOR"])
     return raw, DictToObject(raw)
@@ -181,6 +187,29 @@ class StaticObs:
         return self.p.copy(), np.zeros(2)
 
 
+def add_random_circular(n, seed, goal=(1.0, 1.0), v_max=V_MAX_OBS, r_range=(0.45, 5.0), half_side=5.0, d_min=0.45):
+    """n random circular scenarios RC000.. (same for every variant: generated only from the seed).
+    Obstacle on a circle centred in the goal: speed U(0, v_max), radius U(r_range), initial angle U(0, 2 pi).
+    Robot start U in the square 2*half_side centred in the goal, at least d_min from the obstacle SURFACE."""
+    rng = np.random.default_rng(seed + 1000)
+    g = np.array(goal, float)
+    keys = []
+    for i in range(n):
+        v = rng.uniform(0.0, v_max)
+        R = rng.uniform(*r_range)
+        a = rng.uniform(0.0, 2 * math.pi)
+        o = g + R * np.array([math.cos(a), math.sin(a)])
+        while True:
+            p = g + rng.uniform(-half_side, half_side, 2)
+            if np.linalg.norm(p - o) - R_OBS >= d_min:
+                break
+        k = f"RC{i:03d}"
+        SCENARIOS[k] = dict(name="random circle", goal=tuple(g), robot_start=tuple(p), type="circular",
+                            pos=tuple(o), center=tuple(g), speeds=(float(v),), circle_R=float(R))
+        keys.append(k)
+    return keys
+
+
 def make_obstacle(sc, speed):
     if sc["type"] == "static":
         return StaticObs(sc["pos"])
@@ -228,7 +257,10 @@ def worker(variant, scen_keys, reps, noise, seed, out_json, export_root, record=
     N = cfg.simulation.N_horizon
     NO = cfg.obstacles.N_OBS_MAX
     nub = 8 + 3 * NO
-    off_x, off_y = cfg.robot.off_x, cfg.robot.off_y
+    off_x, off_y = cfg.robot.off_x, cfg.robot.off_y        # hips (kinematics)
+    # body box of the obstacle constraints (lipm_model.py corners): warm start of the lines and collision check
+    body_hx = getattr(cfg.robot, "body_half_length", off_x)
+    body_hy = getattr(cfg.robot, "body_half_width", off_y)
     w = math.sqrt(cfg.robot.g / cfg.robot.h_com)
     step_nom = (cfg.limits.dt_min + cfg.limits.dt_max) / (2 * cfg.simulation.step_per_phase)
     hip_off = {0: (off_x, off_y), 1: (off_x, -off_y), 2: (-off_x, off_y), 3: (-off_x, -off_y)}  # LF RF LH RH
@@ -372,7 +404,10 @@ def worker(variant, scen_keys, reps, noise, seed, out_json, export_root, record=
                                                                obstacle_margin(kind, a[0], a[1], s, tt + ug[iu + 7])))
                                 else:         # optimistic: obstacle standing still
                                     m = k_safe * s["r"]
-                                gap = a @ (ref - pt) - m
+                                # gap between the set and the body box corner closest to it (as the controller)
+                                body_front = max(a @ (c + np.array([ct * sx - st * sy, st * sx + ct * sy]))
+                                                 for sx in (-body_hx, body_hx) for sy in (-body_hy, body_hy))
+                                gap = a @ ref - body_front - m
                                 b = m + 0.5 * max(gap, 0.0) - a @ ref
                                 ug[iu + 8 + 3 * i: iu + 11 + 3 * i] = [a[0], a[1], b]
                             xg[ix + 10] = t_node[br]
@@ -422,7 +457,7 @@ def worker(variant, scen_keys, reps, noise, seed, out_json, export_root, record=
                         ch, sh = math.cosh(w * tau), math.sinh(w * tau)
                         cc = ch * c + sh / w * cd + (1 - ch) * cop
                         yo_t, _ = obs_model.state(t + t_shift + tau)
-                        dclear = dist_point_rect(yo_t, cc, th + thd * tau, off_x, off_y) - R_OBS
+                        dclear = dist_point_rect(yo_t, cc, th + thd * tau, body_hx, body_hy) - R_OBS
                         min_clear = min(min_clear, dclear)
                         if dclear < 0.0:
                             collided = True
@@ -470,7 +505,7 @@ def worker(variant, scen_keys, reps, noise, seed, out_json, export_root, record=
                     path=P.tolist(), obs_path=np.array(obs_path).tolist(),
                     frames=frames,
                     params=dict(kind=kind, k_safe=k_safe, r=R_OBS, vmax=V_MAX_OBS, amax=A_MAX_OBS,
-                                off_x=off_x, off_y=off_y, goal=list(goal), step_nom=step_nom)))
+                                off_x=body_hx, off_y=body_hy, goal=list(goal), step_nom=step_nom)))
                 with open(out_json, "w") as f:     # after every run: partial results survive a stuck solver
                     json.dump(results, f)
                 print(f"[{variant:11s}] {sk} v={speed:.1f} rep={rep}: "
@@ -556,11 +591,19 @@ def main():
     ap.add_argument("--plot", action="store_true")
     ap.add_argument("--record", action="store_true", help="save every solve (robot, obstacle, plans) for animations")
     ap.add_argument("--speed-index", type=int, default=None, help="only this speed of each scenario (0, 1, 2)")
+    ap.add_argument("--random-circular", type=int, default=0,
+                    help="N random circular scenarios around goal (1, 1) instead of --scenarios (reps forced to 1)")
+    ap.add_argument("--rc-rmax", type=float, default=5.0, help="m, max radius of the random obstacle circle")
+    ap.add_argument("--rc-side", type=float, default=10.0, help="m, side of the square of the random robot start")
     ap.add_argument("--worker", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--worker-out", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--export-root", default=None, help=argparse.SUPPRESS)
     args = ap.parse_args()
     scen_keys = args.scenarios.split(",")
+    if args.random_circular > 0:
+        scen_keys = add_random_circular(args.random_circular, args.seed, r_range=(0.45, args.rc_rmax),
+                                        half_side=args.rc_side / 2)
+        args.reps = 1
 
     if args.worker:
         worker(args.worker, scen_keys, args.reps, args.noise, args.seed, args.worker_out, args.export_root,
@@ -581,6 +624,10 @@ def main():
         cmd = [sys.executable, os.path.abspath(__file__), "--worker", v, "--worker-out", wj,
                "--export-root", out, "--scenarios", args.scenarios, "--reps", str(args.reps),
                "--noise", str(args.noise), "--seed", str(args.seed)]
+        if args.random_circular > 0:
+            cmd[cmd.index("--scenarios") + 1] = "RC"
+            cmd += ["--random-circular", str(args.random_circular), "--rc-rmax", str(args.rc_rmax),
+                    "--rc-side", str(args.rc_side)]
         if args.record:
             cmd.append("--record")
         if args.speed_index is not None:

@@ -341,8 +341,10 @@ def _plt():
 
 
 def save(fig, path):
+    """PNG (dpi 130) and a vector PDF copy with the same name (for the thesis)."""
     fig.tight_layout()
     fig.savefig(path, dpi=130)
+    fig.savefig(os.path.splitext(path)[0] + '.pdf')
     import matplotlib.pyplot as plt
     plt.close(fig)
 
@@ -474,26 +476,49 @@ def plot_campaign(out_dir, rows, summary, solves_by_speed, series_list):
         fig, axes = plt.subplots(rows_n, cols, figsize=(5.5 * cols, 4.2 * rows_n), squeeze=False)
         for ax in axes.flat[n:]:
             ax.set_visible(False)
+        # colour: note of the test (e.g. leonardelli / support) when the tests have one, else the outcome;
+        # end marker: outcome (o success, X failed); star: goal
+        by_note = any(s['row'].get('note') for s in series_list)
+        notes = sorted({s['row'].get('note') or '(no note)' for s in series_list})
+        fixed = {'leonardelli': BLUE, 'support': SUCCESS}
+        others = iter([ORANGE, '#8172b3', '#c44e9c', INK2, '#3aa6a6'])
+        note_col = {n: fixed.get(n.lower()) or next(others, GRAY) for n in notes}
+
+        def colour(s):
+            return note_col[s['row'].get('note') or '(no note)'] if by_note else OUTCOME_STYLE[s['row']['outcome']][0]
+
+        goals = []
         for ax, speed in zip(axes.flat, sorted(by_speed)):
             for s in by_speed[speed]:
-                c, _ = OUTCOME_STYLE[s['row']['outcome']]
+                c = colour(s)
                 p = s['path']
-                ax.plot(p['x'], p['y'], color=c, lw=1.2, alpha=0.8)
+                if s['obs'].size:
+                    ax.plot(s['obs'][:, 1], s['obs'][:, 2], color=c if by_note else GRAY, lw=0.8, ls='--', alpha=0.5)
+                    ax.plot(s['obs'][0, 1], s['obs'][0, 2], marker='o', color=GRAY, markersize=6, ls='')
+                ax.plot(p['x'], p['y'], color=c, lw=1.4, alpha=0.9)
                 if p['t'].size:
                     ax.plot(p['x'][-1], p['y'][-1], marker=OUTCOME_STYLE[s['row']['outcome']][1], color=c,
-                            markersize=7, ls='')
-                if s['obs'].size:
-                    ax.plot(s['obs'][:, 1], s['obs'][:, 2], color=GRAY, lw=0.8, alpha=0.6)
-                    ax.plot(s['obs'][0, 1], s['obs'][0, 2], marker='o', color=GRAY, markersize=6, ls='')
+                            markeredgecolor=INK, markersize=8, ls='', zorder=6)
+                g = s.get('goal')
+                if g is not None and np.all(np.isfinite(g[:2])):
+                    ax.plot(g[0], g[1], marker='*', color=INK, markersize=14, ls='', zorder=3)
+                    goals.append(tuple(g[:2]))
             ax.set_title(f'obstacle {speed:.2f} m/s')
             ax.set_xlabel('x [m]')
             ax.set_ylabel('y [m]')
             ax.set_aspect('equal', adjustable='datalim')
         from matplotlib.lines import Line2D
-        axes.flat[0].legend(handles=[Line2D([], [], color=SUCCESS, label='success'),
-                                     Line2D([], [], color=FAILED, label='failed'),
-                                     Line2D([], [], color=GRAY, label='obstacle')], loc='best')
-        fig.suptitle('Paths of the robot (coloured marker: end of the test, gray dot: obstacle at the goal)')
+        if by_note:
+            handles = [Line2D([], [], color=note_col[n], lw=1.6, label=n) for n in notes]
+        else:
+            handles = [Line2D([], [], color=SUCCESS, label='success'), Line2D([], [], color=FAILED, label='failed')]
+        handles += [Line2D([], [], color=GRAY, ls='--', label='obstacle'),
+                    Line2D([], [], marker='o', color=INK2, ls='', label='end: success'),
+                    Line2D([], [], marker='X', color=INK2, ls='', label='end: failed'),
+                    Line2D([], [], marker='*', color=INK, ls='', markersize=12, label='goal')]
+        axes.flat[0].legend(handles=handles, loc='best', fontsize=8)
+        fig.suptitle('Paths of the robot\n(marker: end of the test, gray dot: obstacle at the goal command, star: goal)',
+                     fontsize=9)
         save(fig, os.path.join(out_dir, '6_paths.png'))
 
 
