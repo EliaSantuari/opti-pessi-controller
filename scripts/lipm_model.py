@@ -53,6 +53,9 @@ def create_lipm_ocp(
     # ---- Hip offsets ---
     off_x = cfg.robot.off_x
     off_y = cfg.robot.off_y
+    # ---- Body box of the obstacle constraints (corners), not the hips: the trunk is longer than the hip rectangle ---
+    body_hx = getattr(cfg.robot, "body_half_length", off_x)
+    body_hy = getattr(cfg.robot, "body_half_width", off_y)
 
     # ---- Weights ----
     W_diag_op = [
@@ -358,7 +361,8 @@ def create_lipm_ocp(
         eq_obs_all = []
 
         # 4 angles of the robot must stay in the negative semiplane(we  don't want the robot to be inside the obstacle)
-        corners = [cs.vertcat(off_x, off_y), cs.vertcat(-off_x, off_y), cs.vertcat(-off_x, -off_y), cs.vertcat(off_x, -off_y)]
+        corners = [cs.vertcat(body_hx, body_hy), cs.vertcat(-body_hx, body_hy), cs.vertcat(-body_hx, -body_hy),
+                   cs.vertcat(body_hx, -body_hy)]
 
         # Pose in the MIDDLE of the step (Leonardelli sec. III-C): LIPM at dt/2, yaw with the yaw rate of the step
         dt_step = u_curr[7]
@@ -462,6 +466,8 @@ def create_lipm_ocp(
     # change -> a hard constraint there makes the QP infeasible as soon as the step in progress gets close to the set
     hard_corners = bool(getattr(cfg.obstacles, "hard_corners", False))
     SOFT_ALL = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]    # base+1..4 corners end of step, base+5..6 feet, base+7..10 corners middle
+    CORNERS = (1, 2, 3, 4, 7, 8, 9, 10)
+    corner_penalty = float(getattr(cfg.obstacles, "corner_penalty", 1e3))     # 1e3 = as before
     soft_obs_offsets = [5, 6] if hard_corners else SOFT_ALL
     n_h_branc = 8 + (N_OBS_EQ * cfg.obstacles.N_OBS_MAX) # Total constraint number for each branch
 
@@ -478,8 +484,12 @@ def create_lipm_ocp(
         vel_idx = 6 + (N_OBS_EQ * cfg.obstacles.N_OBS_MAX)
         idx.extend([vel_idx, vel_idx+1])
         # Z: quadratic penalty - z: linear penalty, [4x Kinematic] + [collision] + [2x velocities]
+        # Robot corners (end and middle of the step): linear penalty obstacles.corner_penalty, quadratic 10x
+        # (default 1e3 / 1e4 = as before). Feet keep 1e3 / 1e4
         n_soft_collision = len(obs_offsets) * cfg.obstacles.N_OBS_MAX
-        w = dict(Zu=[1e4]*4 + [1e4]*n_soft_collision + [1e3]*2, zu=[1e3]*4 + [1e3]*n_soft_collision + [1e2]*2,
+        zu_obs = [corner_penalty if j in CORNERS else 1e3 for j in obs_offsets] * cfg.obstacles.N_OBS_MAX
+        Zu_obs = [10.0 * corner_penalty if j in CORNERS else 1e4 for j in obs_offsets] * cfg.obstacles.N_OBS_MAX
+        w = dict(Zu=[1e4]*4 + Zu_obs + [1e3]*2, zu=[1e3]*4 + zu_obs + [1e2]*2,
                  Zl=[0.0]*4 + [0.0]*n_soft_collision + [1e3]*2, zl=[0.0]*4 + [0.0]*n_soft_collision + [1e2]*2)
         # Unify opt and pes
         return idx + [i + n_h_branc for i in idx], w
@@ -532,7 +542,13 @@ def create_lipm_ocp(
     ocp.parameter_values[idx_head + 1] = theta_target
 
     ocp.solver_options.qp_solver = 'PARTIAL_CONDENSING_HPIPM'
-    ocp.solver_options.hessian_approx = 'GAUSS_NEWTON'
+    # Numerical options of the solver only (same OCP), config.yaml simulation.*; defaults = as before
+    #   hessian_approx  GAUSS_NEWTON (cost only) | EXACT (also the curvature of the constraints: |a|^2, a^T p + b)
+    #   qp_iter_max     iterations of HPIPM per QP
+    ocp.solver_options.hessian_approx = getattr(cfg.simulation, "hessian_approx", "GAUSS_NEWTON")
+    if ocp.solver_options.hessian_approx == "EXACT":
+        ocp.solver_options.regularize_method = "PROJECT"     # Hessian made positive definite for the QP
+    ocp.solver_options.qp_solver_iter_max = int(getattr(cfg.simulation, "qp_iter_max", 50))
     ocp.solver_options.integrator_type = 'DISCRETE'
     ocp.solver_options.nlp_solver_type = "SQP"
     ocp.solver_options.nlp_solver_max_iter = cfg.simulation.max_iter

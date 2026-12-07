@@ -35,6 +35,8 @@ LipmConfig LipmConfig::fromYaml(const std::string& path){
     cfg.Iz = readKey<double>(root, "robot", "Iz");
     cfg.off_x = readKey<double>(root, "robot", "off_x");
     cfg.off_y = readKey<double>(root, "robot", "off_y");
+    cfg.body_half_length = readKey<double>(root, "robot", "body_half_length");
+    cfg.body_half_width = readKey<double>(root, "robot", "body_half_width");
     cfg.leg_length = readKey<double>(root, "robot", "leg_length");
     cfg.foot_radius = readKey<double>(root, "robot", "foot_radius");
 

@@ -571,12 +571,14 @@ void AcadosLeggedController::setWarmStart(const std::vector<double>& x0, const G
     const int shift = (gait.stepIndex() != last_step_index_) ? 1 : 0;
     last_step_index_ = gait.stepIndex();
 
-    // Guess of the hyperplane: normal from the closest robot point (CoM or hips) towards the obstacle, 
-    // the line touches the obstacle set (radius + margin) or sits halfway in the gap if the robot is outside of it
+    // Guess of the hyperplane: normal from the closest robot point (CoM or hips) towards the obstacle,
+    // the line touches the obstacle set (radius + margin) or sits halfway in the gap between the set and the BODY box
+    // (corners of lipm_model.py, body_half_length x body_half_width) if the body is outside of it
     const std::string& kind = cfg_.margin_kind;
     const double k_safe = cfg_.safety_factor;
-    auto hyperplaneGuess = [&kind, k_safe](const double c[2], const double hips[4], const ObstacleState& o, bool pessimistic,
-                                           double t_start, double t) {
+    const double bhx = cfg_.body_half_length, bhy = cfg_.body_half_width;
+    auto hyperplaneGuess = [&kind, k_safe, bhx, bhy](const double c[2], double th, const double hips[4],
+                                                     const ObstacleState& o, bool pessimistic, double t_start, double t) {
         // pessimistic: towards the nominal position y0 + v0 t, optimistic: towards y0
         const double tx = pessimistic ? o.x + o.vx * t : o.x;
         const double ty = pessimistic ? o.y + o.vy * t : o.y;
@@ -597,7 +599,15 @@ void AcadosLeggedController::setWarmStart(const std::vector<double>& x0, const G
         // same margin as model constraints of lipm_model.py: set of the whole step, max of the margin at its two ends
         const double m = k_safe * (o.radius + (pessimistic ? std::max(obstacleMargin(kind, ax, ay, o, t_start),
                                                                       obstacleMargin(kind, ax, ay, o, t)) : 0.0));
-        const double gap = ax * (o.x - pt[0]) + ay * (o.y- pt[1]) - m;  // robot point - border of the set
+        // farthest point of the body box along a (the corner closest to the obstacle)
+        const double ct = std::cos(th), st = std::sin(th);
+        double body_front = -1e12;
+        for (const double sx : {-bhx, bhx}) {
+            for (const double sy : {-bhy, bhy}) {
+                body_front = std::max(body_front, ax * (c[0] + ct * sx - st * sy) + ay * (c[1] + st * sx + ct * sy));
+            }
+        }
+        const double gap = ax * o.x + ay * o.y - body_front - m;  // body - border of the set, along a
         const double b = m + 0.5 * std::max(gap, 0.0) - (ax * o.x + ay * o.y);
         return std::array<double, 3>{ax, ay, b};
     };
@@ -638,7 +648,7 @@ void AcadosLeggedController::setWarmStart(const std::vector<double>& x0, const G
                 // pessimistic: set of the whole step k [t_start, t_set], as the constraint of lipm_model.py
                 const double t_start = obstacles[i].t0 + t_node[br];
                 const double t_set = t_start + (br == 1 ? u_guess[iu + 7] : 0.0);
-                const auto ab = hyperplaneGuess(c, hips, obstacles[i], br == 1, t_start, t_set);
+                const auto ab = hyperplaneGuess(c, th, hips, obstacles[i], br == 1, t_start, t_set);
                 u_guess[iu + 8 + 3 * i + 0] = ab[0];
                 u_guess[iu + 8 + 3 * i + 1] = ab[1];
                 u_guess[iu + 8 + 3 * i + 2] = ab[2];
@@ -837,13 +847,15 @@ void AcadosLeggedController::publishObstacles(const std::vector<ObstacleState>& 
 
     for (size_t i = 0; i < obstacles.size(); ++i){
         
+        // obstacles[i].radius = true radius + pos_uncertainty (activeObstacles): the cylinder is the TRUE obstacle,
+        // the red circle around it is the radius seen by the OCP (r + pos_uncertainty)
         visualization_msgs::msg::Marker marker;
         marker.header.frame_id = "odom";
         marker.ns = "obstacle";
         marker.id = static_cast<int>(i);
         marker.type = visualization_msgs::msg::Marker::CYLINDER;
         marker.action = visualization_msgs::msg::Marker::ADD;
-        const double radius = obstacles[i].radius;
+        const double radius = std::max(obstacles[i].radius - cfg_.pos_uncertainty, 0.01);
         marker.scale.x = 2.0 * radius;
         marker.scale.y = 2.0 * radius;
         marker.scale.z = 0.5;
@@ -855,6 +867,28 @@ void AcadosLeggedController::publishObstacles(const std::vector<ObstacleState>& 
         marker.color.a = 1.0f;
         marker.lifetime = rclcpp::Duration::from_seconds(0.5); // disappears if removed from the yaml
         msg.markers.push_back(marker);
+
+        // Radius of the OCP: true radius + pos_uncertainty, red line on the ground
+        visualization_msgs::msg::Marker inflated;
+        inflated.header.frame_id = "odom";
+        inflated.ns = "obstacle_radius_ocp";
+        inflated.id = static_cast<int>(i);
+        inflated.type = visualization_msgs::msg::Marker::LINE_STRIP;
+        inflated.action = visualization_msgs::msg::Marker::ADD;
+        inflated.scale.x = 0.02;
+        inflated.pose.orientation.w = 1.0;
+        inflated.color.r = 1.0f;
+        inflated.color.a = 1.0f;
+        inflated.lifetime = rclcpp::Duration::from_seconds(0.5);
+        for (int j = 0; j <= 48; ++j) {
+            const double ang = 2.0 * M_PI * j / 48.0;
+            geometry_msgs::msg::Point pt;
+            pt.x = obstacles[i].x + obstacles[i].radius * std::cos(ang);
+            pt.y = obstacles[i].y + obstacles[i].radius * std::sin(ang);
+            pt.z = 0.02;
+            inflated.points.push_back(pt);
+        }
+        msg.markers.push_back(inflated);
 
         // Reachable set of the pessimistic branch at node 1, for both formulations (comparison): leonardelli blue,
         // support green. The one used by the OCP (margin_kind) is thicker and opaque

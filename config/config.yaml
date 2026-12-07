@@ -3,8 +3,10 @@ robot:
   g: 9.81                       # m/s^2
   m: 22.647                     # kg
   Iz: 1.048                     # kg/m^2
-  off_x: 0.2407                 # m
-  off_y: 0.134                  # m
+  off_x: 0.2407                 # m, hips (kinematics: footholds, hip-foot reach)
+  off_y: 0.134                  # m, hips
+  body_half_length: 0.3235      # m, half length of the body box of the obstacle constraints (URDF trunk 0.647)
+  body_half_width: 0.16        # m, half width of the body box (max of trunk 0.075 and hips 0.134)
   mu: 0.8                       #
   max_ext_sq: 0.0625              # 0.25 * 0.25
   x_init: [-0.8, -0.5]          # m
@@ -48,7 +50,9 @@ simulation:
   feet_tolerance: 0.04          # m, stop at the goal only every foot is this close to its nominal footholds under the hip
   max_settle_steps: 6           # number of steps at the goal waiting fot he feet, then stop anyway  
   theta_target: 0.0             # rad, goal yaw at start (then the orientation of /goal_pose)
-  max_iter: 6
+  max_iter: 2
+  hessian_approx: "EXACT"       # GAUSS_NEWTON ignores the curvature of the constraints (|a|^2, a^T p): with 2 SQP iterations the hard ones were violated
+  qp_iter_max: 50               # HPIPM iterations per QP (acados default)
 
 # Heading: far from the goal face the velocity (goes around the obstacles looking where it walks),
 # close to the goal reach the goal yaw. Blend per MPC node on the predicted distance from the goal
@@ -69,10 +73,11 @@ obstacle_types:
 
 obstacles:
   N_OBS_MAX: 3
-  margin_kind: "leonardelli"   # leonardelli | min_max | support (pessimistic set, evaluated at the end of each step)
+  margin_kind: "support"   # leonardelli | min_max | support (pessimistic set, evaluated at the end of each step)
   safety_factor: 1.0            # multiplies r + margin in both branches (as the old r_dynamic * 1.8): regenerate after a change
-  hard_corners: true            # robot corners (end and middle of each step) vs separating line: true HARD, false soft (as before)
-  pos_uncertainty: 0.0           # m, e_y added to radius
+  hard_corners: false            # robot corners (end and middle of each step) vs separating line: true HARD, false soft (as before)
+  corner_penalty: 1.0e+5         # linear slack weight of the robot corners (quadratic 10x); 1e3 = old value: regenerate after a change
+  pos_uncertainty: 0.00          # m, e_y added to radius: tracking error of the robot (Gazebo: ~2 cm mean, 5-7 cm in fast manoeuvres)
   vel_uncertainty: 0.0          # m/s, e_v whem velocity is known
   obs_pos_init: [0.1, 1.0]      # m
   r_obs: 0.2                    # m
@@ -85,7 +90,7 @@ obstacles:
   instances:
     # SCENARIOS: keep one uncommented
     # A crossing
-    # - {type: "dynamic", class: "human", pos: [2.0, 1.2], pos_end: [2.0, -1.0], r_obs: 0.2, speed: 0.9, y_dot_max: 1.0, a_max: 1.0}
+    # - {type: "dynamic", class: "human", pos: [2.0, 1.2], pos_end: [2.0, -1.0], r_obs: 0.2, speed: 1.0, y_dot_max: 1.0, a_max: 1.0}
     # B lane
     # - {type: "dynamic", class: "human", pos: [5.0, 0.7], pos_end: [-4.0, 0.7], r_obs: 0.2, speed: 0.8, y_dot_max: 1.0, a_max: 1.0}
     # C chase (goal 6, 0)
@@ -96,9 +101,9 @@ obstacles:
     # - {type: "dynamic", class: "human", pos: [5.0, 0.1], pos_end: [-4.0, 0.1], r_obs: 0.2, speed: 0.8, y_dot_max: 1.0, a_max: 1.0}
 
     # - {type: "static", pos: [0.1, 1.0], r_obs: 0.2, y_dot_max: 1.0, a_max: 1.0}
-    - {type: "dynamic", class: "human", pos: [0.1, 0.5], pos_end: [0.1, -0.7], r_obs: 0.2, speed: 0.8, y_dot_max: 1.0, a_max: 1.0}                
-    # - {type: "circular", class: "human", pos: [0.0, 0.7], center: [1.0, 0.2], r_obs: 0.2, speed: 0.8, clockwise: true, y_dot_max: 1.0, a_max: 1.0}
-    # - {type: "adversarial", pos: [0.1, 0.5], r_obs: 0.2, speed: 0.2, y_dot_max: 1.0, a_max: 1.0}
+    # - {type: "dynamic", class: "human", pos: [0.1, 0.5], pos_end: [0.1, -0.7], r_obs: 0.2, speed: 0.6, y_dot_max: 1.0, a_max: 1.0}                
+    # - {type: "circular", class: "human", pos: [0.0, 0.7], center: [1.0, 0.2], r_obs: 0.2, speed: 0.8, clockwise: false, y_dot_max: 1.0, a_max: 1.0}
+    - {type: "adversarial", pos: [0.1, 0.5], r_obs: 0.2, speed: 0.3, y_dot_max: 1.0, a_max: 1.0}
 
   random:
     count: 0                    # 0 = 0ff
