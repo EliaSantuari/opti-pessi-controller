@@ -159,7 +159,7 @@ void ocp_lipm_opti_pessi_acados_create_set_plan(ocp_nlp_plan_t* nlp_solver_plan,
     }
     nlp_solver_plan->nlp_constraints[N] = BGH;
 
-    nlp_solver_plan->regularization = NO_REGULARIZE;
+    nlp_solver_plan->regularization = PROJECT;
 
     nlp_solver_plan->globalization = MERIT_BACKTRACKING;
 }
@@ -327,6 +327,8 @@ void ocp_lipm_opti_pessi_acados_create_setup_functions(ocp_lipm_opti_pessi_solve
     {
         MAP_CASADI_FNC(nl_constr_h_0_fun_jac, lipm_opti_pessi_constr_h_0_fun_jac_uxt_zt);
         MAP_CASADI_FNC(nl_constr_h_0_fun, lipm_opti_pessi_constr_h_0_fun);
+        MAP_CASADI_FNC(nl_constr_h_0_fun_jac_hess, lipm_opti_pessi_constr_h_0_fun_jac_uxt_zt_hess);
+        
         // constraints.constr_type == "BGH" and dims.nh > 0
         capsule->nl_constr_h_fun_jac = (external_function_external_param_casadi *) malloc(sizeof(external_function_external_param_casadi)*(N-1));
         for (int i = 0; i < N-1; i++) {
@@ -336,10 +338,15 @@ void ocp_lipm_opti_pessi_acados_create_setup_functions(ocp_lipm_opti_pessi_solve
         for (int i = 0; i < N-1; i++) {
             MAP_CASADI_FNC(nl_constr_h_fun[i], lipm_opti_pessi_constr_h_fun);
         }
+        capsule->nl_constr_h_fun_jac_hess = (external_function_external_param_casadi *) malloc(sizeof(external_function_external_param_casadi)*(N-1));
+        for (int i = 0; i < N-1; i++) {
+            MAP_CASADI_FNC(nl_constr_h_fun_jac_hess[i], lipm_opti_pessi_constr_h_fun_jac_uxt_zt_hess);
+        }
     
         // nonlinear least squares function
         MAP_CASADI_FNC(cost_y_0_fun, lipm_opti_pessi_cost_y_0_fun);
         MAP_CASADI_FNC(cost_y_0_fun_jac_ut_xt, lipm_opti_pessi_cost_y_0_fun_jac_ut_xt);
+        MAP_CASADI_FNC(cost_y_0_hess, lipm_opti_pessi_cost_y_0_hess);
 
 
 
@@ -362,6 +369,11 @@ void ocp_lipm_opti_pessi_acados_create_setup_functions(ocp_lipm_opti_pessi_solve
     
 
     
+        capsule->discr_dyn_phi_fun_jac_ut_xt_hess = (external_function_external_param_casadi *) malloc(sizeof(external_function_external_param_casadi)*N);
+        for (int i = 0; i < N; i++)
+        {
+            MAP_CASADI_FNC(discr_dyn_phi_fun_jac_ut_xt_hess[i], lipm_opti_pessi_dyn_disc_phi_fun_jac_hess);
+        }
         // nonlinear least squares cost
         capsule->cost_y_fun = (external_function_external_param_casadi *) malloc(sizeof(external_function_external_param_casadi)*(N-1));
         for (int i = 0; i < N-1; i++)
@@ -374,10 +386,16 @@ void ocp_lipm_opti_pessi_acados_create_setup_functions(ocp_lipm_opti_pessi_solve
         {
             MAP_CASADI_FNC(cost_y_fun_jac_ut_xt[i], lipm_opti_pessi_cost_y_fun_jac_ut_xt);
         }
+        capsule->cost_y_hess = (external_function_external_param_casadi *) malloc(sizeof(external_function_external_param_casadi)*(N-1));
+        for (int i = 0; i < N-1; i++)
+        {
+            MAP_CASADI_FNC(cost_y_hess[i], lipm_opti_pessi_cost_y_hess);
+        }
     } // N > 0
     // nonlinear least square function
     MAP_CASADI_FNC(cost_y_e_fun, lipm_opti_pessi_cost_y_e_fun);
     MAP_CASADI_FNC(cost_y_e_fun_jac_ut_xt, lipm_opti_pessi_cost_y_e_fun_jac_ut_xt);
+    MAP_CASADI_FNC(cost_y_e_hess, lipm_opti_pessi_cost_y_e_hess);
 
 #undef MAP_CASADI_FNC
 }
@@ -618,72 +636,72 @@ void ocp_lipm_opti_pessi_acados_create_setup_nlp_in_numerical_values(ocp_lipm_op
     Zu_0[1] = 10000;
     Zu_0[2] = 10000;
     Zu_0[3] = 10000;
-    Zu_0[4] = 10000;
-    Zu_0[5] = 10000;
-    Zu_0[6] = 10000;
-    Zu_0[7] = 10000;
+    Zu_0[4] = 1000000;
+    Zu_0[5] = 1000000;
+    Zu_0[6] = 1000000;
+    Zu_0[7] = 1000000;
     Zu_0[8] = 10000;
     Zu_0[9] = 10000;
-    Zu_0[10] = 10000;
-    Zu_0[11] = 10000;
-    Zu_0[12] = 10000;
-    Zu_0[13] = 10000;
-    Zu_0[14] = 10000;
-    Zu_0[15] = 10000;
-    Zu_0[16] = 10000;
-    Zu_0[17] = 10000;
+    Zu_0[10] = 1000000;
+    Zu_0[11] = 1000000;
+    Zu_0[12] = 1000000;
+    Zu_0[13] = 1000000;
+    Zu_0[14] = 1000000;
+    Zu_0[15] = 1000000;
+    Zu_0[16] = 1000000;
+    Zu_0[17] = 1000000;
     Zu_0[18] = 10000;
     Zu_0[19] = 10000;
-    Zu_0[20] = 10000;
-    Zu_0[21] = 10000;
-    Zu_0[22] = 10000;
-    Zu_0[23] = 10000;
-    Zu_0[24] = 10000;
-    Zu_0[25] = 10000;
-    Zu_0[26] = 10000;
-    Zu_0[27] = 10000;
+    Zu_0[20] = 1000000;
+    Zu_0[21] = 1000000;
+    Zu_0[22] = 1000000;
+    Zu_0[23] = 1000000;
+    Zu_0[24] = 1000000;
+    Zu_0[25] = 1000000;
+    Zu_0[26] = 1000000;
+    Zu_0[27] = 1000000;
     Zu_0[28] = 10000;
     Zu_0[29] = 10000;
-    Zu_0[30] = 10000;
-    Zu_0[31] = 10000;
-    Zu_0[32] = 10000;
-    Zu_0[33] = 10000;
+    Zu_0[30] = 1000000;
+    Zu_0[31] = 1000000;
+    Zu_0[32] = 1000000;
+    Zu_0[33] = 1000000;
     Zu_0[34] = 1000;
     Zu_0[35] = 1000;
     Zu_0[36] = 10000;
     Zu_0[37] = 10000;
     Zu_0[38] = 10000;
     Zu_0[39] = 10000;
-    Zu_0[40] = 10000;
-    Zu_0[41] = 10000;
-    Zu_0[42] = 10000;
-    Zu_0[43] = 10000;
+    Zu_0[40] = 1000000;
+    Zu_0[41] = 1000000;
+    Zu_0[42] = 1000000;
+    Zu_0[43] = 1000000;
     Zu_0[44] = 10000;
     Zu_0[45] = 10000;
-    Zu_0[46] = 10000;
-    Zu_0[47] = 10000;
-    Zu_0[48] = 10000;
-    Zu_0[49] = 10000;
-    Zu_0[50] = 10000;
-    Zu_0[51] = 10000;
-    Zu_0[52] = 10000;
-    Zu_0[53] = 10000;
+    Zu_0[46] = 1000000;
+    Zu_0[47] = 1000000;
+    Zu_0[48] = 1000000;
+    Zu_0[49] = 1000000;
+    Zu_0[50] = 1000000;
+    Zu_0[51] = 1000000;
+    Zu_0[52] = 1000000;
+    Zu_0[53] = 1000000;
     Zu_0[54] = 10000;
     Zu_0[55] = 10000;
-    Zu_0[56] = 10000;
-    Zu_0[57] = 10000;
-    Zu_0[58] = 10000;
-    Zu_0[59] = 10000;
-    Zu_0[60] = 10000;
-    Zu_0[61] = 10000;
-    Zu_0[62] = 10000;
-    Zu_0[63] = 10000;
+    Zu_0[56] = 1000000;
+    Zu_0[57] = 1000000;
+    Zu_0[58] = 1000000;
+    Zu_0[59] = 1000000;
+    Zu_0[60] = 1000000;
+    Zu_0[61] = 1000000;
+    Zu_0[62] = 1000000;
+    Zu_0[63] = 1000000;
     Zu_0[64] = 10000;
     Zu_0[65] = 10000;
-    Zu_0[66] = 10000;
-    Zu_0[67] = 10000;
-    Zu_0[68] = 10000;
-    Zu_0[69] = 10000;
+    Zu_0[66] = 1000000;
+    Zu_0[67] = 1000000;
+    Zu_0[68] = 1000000;
+    Zu_0[69] = 1000000;
     Zu_0[70] = 1000;
     Zu_0[71] = 1000;
     zl_0[34] = 100;
@@ -694,72 +712,72 @@ void ocp_lipm_opti_pessi_acados_create_setup_nlp_in_numerical_values(ocp_lipm_op
     zu_0[1] = 1000;
     zu_0[2] = 1000;
     zu_0[3] = 1000;
-    zu_0[4] = 1000;
-    zu_0[5] = 1000;
-    zu_0[6] = 1000;
-    zu_0[7] = 1000;
+    zu_0[4] = 100000;
+    zu_0[5] = 100000;
+    zu_0[6] = 100000;
+    zu_0[7] = 100000;
     zu_0[8] = 1000;
     zu_0[9] = 1000;
-    zu_0[10] = 1000;
-    zu_0[11] = 1000;
-    zu_0[12] = 1000;
-    zu_0[13] = 1000;
-    zu_0[14] = 1000;
-    zu_0[15] = 1000;
-    zu_0[16] = 1000;
-    zu_0[17] = 1000;
+    zu_0[10] = 100000;
+    zu_0[11] = 100000;
+    zu_0[12] = 100000;
+    zu_0[13] = 100000;
+    zu_0[14] = 100000;
+    zu_0[15] = 100000;
+    zu_0[16] = 100000;
+    zu_0[17] = 100000;
     zu_0[18] = 1000;
     zu_0[19] = 1000;
-    zu_0[20] = 1000;
-    zu_0[21] = 1000;
-    zu_0[22] = 1000;
-    zu_0[23] = 1000;
-    zu_0[24] = 1000;
-    zu_0[25] = 1000;
-    zu_0[26] = 1000;
-    zu_0[27] = 1000;
+    zu_0[20] = 100000;
+    zu_0[21] = 100000;
+    zu_0[22] = 100000;
+    zu_0[23] = 100000;
+    zu_0[24] = 100000;
+    zu_0[25] = 100000;
+    zu_0[26] = 100000;
+    zu_0[27] = 100000;
     zu_0[28] = 1000;
     zu_0[29] = 1000;
-    zu_0[30] = 1000;
-    zu_0[31] = 1000;
-    zu_0[32] = 1000;
-    zu_0[33] = 1000;
+    zu_0[30] = 100000;
+    zu_0[31] = 100000;
+    zu_0[32] = 100000;
+    zu_0[33] = 100000;
     zu_0[34] = 100;
     zu_0[35] = 100;
     zu_0[36] = 1000;
     zu_0[37] = 1000;
     zu_0[38] = 1000;
     zu_0[39] = 1000;
-    zu_0[40] = 1000;
-    zu_0[41] = 1000;
-    zu_0[42] = 1000;
-    zu_0[43] = 1000;
+    zu_0[40] = 100000;
+    zu_0[41] = 100000;
+    zu_0[42] = 100000;
+    zu_0[43] = 100000;
     zu_0[44] = 1000;
     zu_0[45] = 1000;
-    zu_0[46] = 1000;
-    zu_0[47] = 1000;
-    zu_0[48] = 1000;
-    zu_0[49] = 1000;
-    zu_0[50] = 1000;
-    zu_0[51] = 1000;
-    zu_0[52] = 1000;
-    zu_0[53] = 1000;
+    zu_0[46] = 100000;
+    zu_0[47] = 100000;
+    zu_0[48] = 100000;
+    zu_0[49] = 100000;
+    zu_0[50] = 100000;
+    zu_0[51] = 100000;
+    zu_0[52] = 100000;
+    zu_0[53] = 100000;
     zu_0[54] = 1000;
     zu_0[55] = 1000;
-    zu_0[56] = 1000;
-    zu_0[57] = 1000;
-    zu_0[58] = 1000;
-    zu_0[59] = 1000;
-    zu_0[60] = 1000;
-    zu_0[61] = 1000;
-    zu_0[62] = 1000;
-    zu_0[63] = 1000;
+    zu_0[56] = 100000;
+    zu_0[57] = 100000;
+    zu_0[58] = 100000;
+    zu_0[59] = 100000;
+    zu_0[60] = 100000;
+    zu_0[61] = 100000;
+    zu_0[62] = 100000;
+    zu_0[63] = 100000;
     zu_0[64] = 1000;
     zu_0[65] = 1000;
-    zu_0[66] = 1000;
-    zu_0[67] = 1000;
-    zu_0[68] = 1000;
-    zu_0[69] = 1000;
+    zu_0[66] = 100000;
+    zu_0[67] = 100000;
+    zu_0[68] = 100000;
+    zu_0[69] = 100000;
     zu_0[70] = 100;
     zu_0[71] = 100;
 
@@ -777,68 +795,164 @@ void ocp_lipm_opti_pessi_acados_create_setup_nlp_in_numerical_values(ocp_lipm_op
     // change only the non-zero elements:
     Zl[0] = 1000;
     Zl[1] = 1000;
-    Zl[12] = 1000;
-    Zl[13] = 1000;
-    Zl[24] = 1000;
-    Zl[25] = 1000;
+    Zl[36] = 1000;
+    Zl[37] = 1000;
+    Zl[72] = 1000;
+    Zl[73] = 1000;
     Zu[0] = 1000;
     Zu[1] = 1000;
     Zu[2] = 10000;
     Zu[3] = 10000;
     Zu[4] = 10000;
     Zu[5] = 10000;
-    Zu[6] = 10000;
-    Zu[7] = 10000;
-    Zu[8] = 10000;
-    Zu[9] = 10000;
+    Zu[6] = 1000000;
+    Zu[7] = 1000000;
+    Zu[8] = 1000000;
+    Zu[9] = 1000000;
     Zu[10] = 10000;
     Zu[11] = 10000;
-    Zu[12] = 1000;
-    Zu[13] = 1000;
-    Zu[14] = 10000;
-    Zu[15] = 10000;
-    Zu[16] = 10000;
-    Zu[17] = 10000;
-    Zu[18] = 10000;
-    Zu[19] = 10000;
+    Zu[12] = 1000000;
+    Zu[13] = 1000000;
+    Zu[14] = 1000000;
+    Zu[15] = 1000000;
+    Zu[16] = 1000000;
+    Zu[17] = 1000000;
+    Zu[18] = 1000000;
+    Zu[19] = 1000000;
     Zu[20] = 10000;
     Zu[21] = 10000;
-    Zu[22] = 10000;
-    Zu[23] = 10000;
-    Zu[24] = 1000;
-    Zu[25] = 1000;
+    Zu[22] = 1000000;
+    Zu[23] = 1000000;
+    Zu[24] = 1000000;
+    Zu[25] = 1000000;
+    Zu[26] = 1000000;
+    Zu[27] = 1000000;
+    Zu[28] = 1000000;
+    Zu[29] = 1000000;
+    Zu[30] = 10000;
+    Zu[31] = 10000;
+    Zu[32] = 1000000;
+    Zu[33] = 1000000;
+    Zu[34] = 1000000;
+    Zu[35] = 1000000;
+    Zu[36] = 1000;
+    Zu[37] = 1000;
+    Zu[38] = 10000;
+    Zu[39] = 10000;
+    Zu[40] = 10000;
+    Zu[41] = 10000;
+    Zu[42] = 1000000;
+    Zu[43] = 1000000;
+    Zu[44] = 1000000;
+    Zu[45] = 1000000;
+    Zu[46] = 10000;
+    Zu[47] = 10000;
+    Zu[48] = 1000000;
+    Zu[49] = 1000000;
+    Zu[50] = 1000000;
+    Zu[51] = 1000000;
+    Zu[52] = 1000000;
+    Zu[53] = 1000000;
+    Zu[54] = 1000000;
+    Zu[55] = 1000000;
+    Zu[56] = 10000;
+    Zu[57] = 10000;
+    Zu[58] = 1000000;
+    Zu[59] = 1000000;
+    Zu[60] = 1000000;
+    Zu[61] = 1000000;
+    Zu[62] = 1000000;
+    Zu[63] = 1000000;
+    Zu[64] = 1000000;
+    Zu[65] = 1000000;
+    Zu[66] = 10000;
+    Zu[67] = 10000;
+    Zu[68] = 1000000;
+    Zu[69] = 1000000;
+    Zu[70] = 1000000;
+    Zu[71] = 1000000;
+    Zu[72] = 1000;
+    Zu[73] = 1000;
     zl[0] = 100;
     zl[1] = 100;
-    zl[12] = 100;
-    zl[13] = 100;
-    zl[24] = 100;
-    zl[25] = 100;
+    zl[36] = 100;
+    zl[37] = 100;
+    zl[72] = 100;
+    zl[73] = 100;
     zu[0] = 100;
     zu[1] = 100;
     zu[2] = 1000;
     zu[3] = 1000;
     zu[4] = 1000;
     zu[5] = 1000;
-    zu[6] = 1000;
-    zu[7] = 1000;
-    zu[8] = 1000;
-    zu[9] = 1000;
+    zu[6] = 100000;
+    zu[7] = 100000;
+    zu[8] = 100000;
+    zu[9] = 100000;
     zu[10] = 1000;
     zu[11] = 1000;
-    zu[12] = 100;
-    zu[13] = 100;
-    zu[14] = 1000;
-    zu[15] = 1000;
-    zu[16] = 1000;
-    zu[17] = 1000;
-    zu[18] = 1000;
-    zu[19] = 1000;
+    zu[12] = 100000;
+    zu[13] = 100000;
+    zu[14] = 100000;
+    zu[15] = 100000;
+    zu[16] = 100000;
+    zu[17] = 100000;
+    zu[18] = 100000;
+    zu[19] = 100000;
     zu[20] = 1000;
     zu[21] = 1000;
-    zu[22] = 1000;
-    zu[23] = 1000;
-    zu[24] = 100;
-    zu[25] = 100;
+    zu[22] = 100000;
+    zu[23] = 100000;
+    zu[24] = 100000;
+    zu[25] = 100000;
+    zu[26] = 100000;
+    zu[27] = 100000;
+    zu[28] = 100000;
+    zu[29] = 100000;
+    zu[30] = 1000;
+    zu[31] = 1000;
+    zu[32] = 100000;
+    zu[33] = 100000;
+    zu[34] = 100000;
+    zu[35] = 100000;
+    zu[36] = 100;
+    zu[37] = 100;
+    zu[38] = 1000;
+    zu[39] = 1000;
+    zu[40] = 1000;
+    zu[41] = 1000;
+    zu[42] = 100000;
+    zu[43] = 100000;
+    zu[44] = 100000;
+    zu[45] = 100000;
+    zu[46] = 1000;
+    zu[47] = 1000;
+    zu[48] = 100000;
+    zu[49] = 100000;
+    zu[50] = 100000;
+    zu[51] = 100000;
+    zu[52] = 100000;
+    zu[53] = 100000;
+    zu[54] = 100000;
+    zu[55] = 100000;
+    zu[56] = 1000;
+    zu[57] = 1000;
+    zu[58] = 100000;
+    zu[59] = 100000;
+    zu[60] = 100000;
+    zu[61] = 100000;
+    zu[62] = 100000;
+    zu[63] = 100000;
+    zu[64] = 100000;
+    zu[65] = 100000;
+    zu[66] = 1000;
+    zu[67] = 1000;
+    zu[68] = 100000;
+    zu[69] = 100000;
+    zu[70] = 100000;
+    zu[71] = 100000;
+    zu[72] = 100;
+    zu[73] = 100;
 
     for (int i = 1; i < N; i++)
     {
@@ -1408,26 +1522,74 @@ void ocp_lipm_opti_pessi_acados_create_setup_nlp_in_numerical_values(ocp_lipm_op
     idxsh[1] = 1;
     idxsh[2] = 2;
     idxsh[3] = 3;
-    idxsh[4] = 11;
-    idxsh[5] = 12;
-    idxsh[6] = 23;
-    idxsh[7] = 24;
-    idxsh[8] = 35;
-    idxsh[9] = 36;
-    idxsh[10] = 42;
-    idxsh[11] = 43;
-    idxsh[12] = 44;
-    idxsh[13] = 45;
-    idxsh[14] = 46;
-    idxsh[15] = 47;
-    idxsh[16] = 55;
-    idxsh[17] = 56;
-    idxsh[18] = 67;
-    idxsh[19] = 68;
-    idxsh[20] = 79;
-    idxsh[21] = 80;
-    idxsh[22] = 86;
-    idxsh[23] = 87;
+    idxsh[4] = 7;
+    idxsh[5] = 8;
+    idxsh[6] = 9;
+    idxsh[7] = 10;
+    idxsh[8] = 11;
+    idxsh[9] = 12;
+    idxsh[10] = 13;
+    idxsh[11] = 14;
+    idxsh[12] = 15;
+    idxsh[13] = 16;
+    idxsh[14] = 19;
+    idxsh[15] = 20;
+    idxsh[16] = 21;
+    idxsh[17] = 22;
+    idxsh[18] = 23;
+    idxsh[19] = 24;
+    idxsh[20] = 25;
+    idxsh[21] = 26;
+    idxsh[22] = 27;
+    idxsh[23] = 28;
+    idxsh[24] = 31;
+    idxsh[25] = 32;
+    idxsh[26] = 33;
+    idxsh[27] = 34;
+    idxsh[28] = 35;
+    idxsh[29] = 36;
+    idxsh[30] = 37;
+    idxsh[31] = 38;
+    idxsh[32] = 39;
+    idxsh[33] = 40;
+    idxsh[34] = 42;
+    idxsh[35] = 43;
+    idxsh[36] = 44;
+    idxsh[37] = 45;
+    idxsh[38] = 46;
+    idxsh[39] = 47;
+    idxsh[40] = 51;
+    idxsh[41] = 52;
+    idxsh[42] = 53;
+    idxsh[43] = 54;
+    idxsh[44] = 55;
+    idxsh[45] = 56;
+    idxsh[46] = 57;
+    idxsh[47] = 58;
+    idxsh[48] = 59;
+    idxsh[49] = 60;
+    idxsh[50] = 63;
+    idxsh[51] = 64;
+    idxsh[52] = 65;
+    idxsh[53] = 66;
+    idxsh[54] = 67;
+    idxsh[55] = 68;
+    idxsh[56] = 69;
+    idxsh[57] = 70;
+    idxsh[58] = 71;
+    idxsh[59] = 72;
+    idxsh[60] = 75;
+    idxsh[61] = 76;
+    idxsh[62] = 77;
+    idxsh[63] = 78;
+    idxsh[64] = 79;
+    idxsh[65] = 80;
+    idxsh[66] = 81;
+    idxsh[67] = 82;
+    idxsh[68] = 83;
+    idxsh[69] = 84;
+    idxsh[70] = 86;
+    idxsh[71] = 87;
     double* lush = calloc(2*NSH, sizeof(double));
     double* lsh = lush;
     double* ush = lush + NSH;
@@ -1492,18 +1654,23 @@ void ocp_lipm_opti_pessi_acados_create_setup_nlp_in(ocp_lipm_opti_pessi_solver_c
         
         
         
+        ocp_nlp_dynamics_model_set_external_param_fun(nlp_config, nlp_dims, nlp_in, i, "disc_dyn_fun_jac_hess",
+                                   &capsule->discr_dyn_phi_fun_jac_ut_xt_hess[i]);
     }
 
     /**** Cost ****/
     ocp_nlp_cost_model_set_external_param_fun(nlp_config, nlp_dims, nlp_in, 0, "nls_y_fun", &capsule->cost_y_0_fun);
     ocp_nlp_cost_model_set_external_param_fun(nlp_config, nlp_dims, nlp_in, 0, "nls_y_fun_jac", &capsule->cost_y_0_fun_jac_ut_xt);
+    ocp_nlp_cost_model_set_external_param_fun(nlp_config, nlp_dims, nlp_in, 0, "nls_y_hess", &capsule->cost_y_0_hess);
     for (int i = 1; i < N; i++)
     {
         ocp_nlp_cost_model_set_external_param_fun(nlp_config, nlp_dims, nlp_in, i, "nls_y_fun", &capsule->cost_y_fun[i-1]);
         ocp_nlp_cost_model_set_external_param_fun(nlp_config, nlp_dims, nlp_in, i, "nls_y_fun_jac", &capsule->cost_y_fun_jac_ut_xt[i-1]);
+        ocp_nlp_cost_model_set_external_param_fun(nlp_config, nlp_dims, nlp_in, i, "nls_y_hess", &capsule->cost_y_hess[i-1]);
     }
     ocp_nlp_cost_model_set_external_param_fun(nlp_config, nlp_dims, nlp_in, N, "nls_y_fun", &capsule->cost_y_e_fun);
     ocp_nlp_cost_model_set_external_param_fun(nlp_config, nlp_dims, nlp_in, N, "nls_y_fun_jac", &capsule->cost_y_e_fun_jac_ut_xt);
+    ocp_nlp_cost_model_set_external_param_fun(nlp_config, nlp_dims, nlp_in, N, "nls_y_hess", &capsule->cost_y_e_hess);
 
     /**** Constraints ****/
 
@@ -1512,6 +1679,9 @@ void ocp_lipm_opti_pessi_acados_create_setup_nlp_in(ocp_lipm_opti_pessi_solver_c
     // set up nonlinear constraints for initial stage
     ocp_nlp_constraints_model_set_external_param_fun(nlp_config, nlp_dims, nlp_in, 0, "nl_constr_h_fun_jac", &capsule->nl_constr_h_0_fun_jac);
     ocp_nlp_constraints_model_set_external_param_fun(nlp_config, nlp_dims, nlp_in, 0, "nl_constr_h_fun", &capsule->nl_constr_h_0_fun);
+    
+    ocp_nlp_constraints_model_set_external_param_fun(nlp_config, nlp_dims, nlp_in, 0, "nl_constr_h_fun_jac_hess",
+                                  &capsule->nl_constr_h_0_fun_jac_hess);
     
     
     
@@ -1525,6 +1695,9 @@ void ocp_lipm_opti_pessi_acados_create_setup_nlp_in(ocp_lipm_opti_pessi_solver_c
                                       &capsule->nl_constr_h_fun_jac[i-1]);
         ocp_nlp_constraints_model_set_external_param_fun(nlp_config, nlp_dims, nlp_in, i, "nl_constr_h_fun",
                                       &capsule->nl_constr_h_fun[i-1]);
+        
+        ocp_nlp_constraints_model_set_external_param_fun(nlp_config, nlp_dims, nlp_in, i,
+                                      "nl_constr_h_fun_jac_hess", &capsule->nl_constr_h_fun_jac_hess[i-1]);
         
         
       
@@ -1548,6 +1721,17 @@ static void ocp_lipm_opti_pessi_acados_create_set_opts(ocp_lipm_opti_pessi_solve
     ************************************************/
 
 
+    int nlp_solver_exact_hessian = 1;
+    ocp_nlp_solver_opts_set(nlp_config, nlp_opts, "exact_hess", &nlp_solver_exact_hessian);
+
+    int exact_hess_dyn = 1;
+    ocp_nlp_solver_opts_set(nlp_config, nlp_opts, "exact_hess_dyn", &exact_hess_dyn);
+
+    int exact_hess_cost = 1;
+    ocp_nlp_solver_opts_set(nlp_config, nlp_opts, "exact_hess_cost", &exact_hess_cost);
+
+    int exact_hess_constr = 1;
+    ocp_nlp_solver_opts_set(nlp_config, nlp_opts, "exact_hess_constr", &exact_hess_constr);
 
     int fixed_hess = 0;
     ocp_nlp_solver_opts_set(nlp_config, nlp_opts, "fixed_hess", &fixed_hess);
@@ -1590,6 +1774,16 @@ static void ocp_lipm_opti_pessi_acados_create_set_opts(ocp_lipm_opti_pessi_solve
     int qp_solver_cond_N;const int qp_solver_cond_N_ori = 6;
     qp_solver_cond_N = N < qp_solver_cond_N_ori ? N : qp_solver_cond_N_ori; // use the minimum value here
     ocp_nlp_solver_opts_set(nlp_config, nlp_opts, "qp_cond_N", &qp_solver_cond_N);
+    double reg_epsilon = 0.0001;
+    ocp_nlp_solver_opts_set(nlp_config, nlp_opts, "reg_epsilon", &reg_epsilon);
+    double reg_max_cond_block = 10000000;
+    ocp_nlp_solver_opts_set(nlp_config, nlp_opts, "reg_max_cond_block", &reg_max_cond_block);
+
+    double reg_min_epsilon = 0.00000001;
+    ocp_nlp_solver_opts_set(nlp_config, nlp_opts, "reg_min_epsilon", &reg_min_epsilon);
+
+    bool reg_adaptive_eps = false;
+    ocp_nlp_solver_opts_set(nlp_config, nlp_opts, "reg_adaptive_eps", &reg_adaptive_eps);
 
     int nlp_solver_ext_qp_res = 0;
     ocp_nlp_solver_opts_set(nlp_config, nlp_opts, "ext_qp_res", &nlp_solver_ext_qp_res);
@@ -1978,36 +2172,45 @@ int ocp_lipm_opti_pessi_acados_free(ocp_lipm_opti_pessi_solver_capsule* capsule)
         
 
         
+        external_function_external_param_casadi_free(&capsule->discr_dyn_phi_fun_jac_ut_xt_hess[i]);
     }
     free(capsule->discr_dyn_phi_fun);
     free(capsule->discr_dyn_phi_fun_jac_ut_xt);
   
   
   
+    free(capsule->discr_dyn_phi_fun_jac_ut_xt_hess);
 
     // cost
     external_function_external_param_casadi_free(&capsule->cost_y_0_fun);
     external_function_external_param_casadi_free(&capsule->cost_y_0_fun_jac_ut_xt);
+    external_function_external_param_casadi_free(&capsule->cost_y_0_hess);
     for (int i = 0; i < N - 1; i++)
     {
         external_function_external_param_casadi_free(&capsule->cost_y_fun[i]);
         external_function_external_param_casadi_free(&capsule->cost_y_fun_jac_ut_xt[i]);
+        external_function_external_param_casadi_free(&capsule->cost_y_hess[i]);
     }
     free(capsule->cost_y_fun);
     free(capsule->cost_y_fun_jac_ut_xt);
+    free(capsule->cost_y_hess);
     external_function_external_param_casadi_free(&capsule->cost_y_e_fun);
     external_function_external_param_casadi_free(&capsule->cost_y_e_fun_jac_ut_xt);
+    external_function_external_param_casadi_free(&capsule->cost_y_e_hess);
 
     // constraints
     for (int i = 0; i < N-1; i++)
     {
         external_function_external_param_casadi_free(&capsule->nl_constr_h_fun_jac[i]);
         external_function_external_param_casadi_free(&capsule->nl_constr_h_fun[i]);
+        external_function_external_param_casadi_free(&capsule->nl_constr_h_fun_jac_hess[i]);
     }
     free(capsule->nl_constr_h_fun_jac);
     free(capsule->nl_constr_h_fun);
+    free(capsule->nl_constr_h_fun_jac_hess);
     external_function_external_param_casadi_free(&capsule->nl_constr_h_0_fun_jac);
     external_function_external_param_casadi_free(&capsule->nl_constr_h_0_fun);
+    external_function_external_param_casadi_free(&capsule->nl_constr_h_0_fun_jac_hess);
 
 
 

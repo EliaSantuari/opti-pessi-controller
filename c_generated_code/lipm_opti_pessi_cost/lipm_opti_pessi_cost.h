@@ -30,6 +30,12 @@ const int *lipm_opti_pessi_cost_y_0_fun_jac_ut_xt_sparsity_in(int);
 const int *lipm_opti_pessi_cost_y_0_fun_jac_ut_xt_sparsity_out(int);
 int lipm_opti_pessi_cost_y_0_fun_jac_ut_xt_n_in(void);
 int lipm_opti_pessi_cost_y_0_fun_jac_ut_xt_n_out(void);
+int lipm_opti_pessi_cost_y_0_hess(const real_t** arg, real_t** res, int* iw, real_t* w, void *mem);
+int lipm_opti_pessi_cost_y_0_hess_work(int *, int *, int *, int *);
+const int *lipm_opti_pessi_cost_y_0_hess_sparsity_in(int);
+const int *lipm_opti_pessi_cost_y_0_hess_sparsity_out(int);
+int lipm_opti_pessi_cost_y_0_hess_n_in(void);
+int lipm_opti_pessi_cost_y_0_hess_n_out(void);
 
 
 
@@ -48,6 +54,12 @@ const int *lipm_opti_pessi_cost_y_fun_jac_ut_xt_sparsity_in(int);
 const int *lipm_opti_pessi_cost_y_fun_jac_ut_xt_sparsity_out(int);
 int lipm_opti_pessi_cost_y_fun_jac_ut_xt_n_in(void);
 int lipm_opti_pessi_cost_y_fun_jac_ut_xt_n_out(void);
+int lipm_opti_pessi_cost_y_hess(const real_t** arg, real_t** res, int* iw, real_t* w, void *mem);
+int lipm_opti_pessi_cost_y_hess_work(int *, int *, int *, int *);
+const int *lipm_opti_pessi_cost_y_hess_sparsity_in(int);
+const int *lipm_opti_pessi_cost_y_hess_sparsity_out(int);
+int lipm_opti_pessi_cost_y_hess_n_in(void);
+int lipm_opti_pessi_cost_y_hess_n_out(void);
 
 
 
@@ -66,6 +78,12 @@ const int *lipm_opti_pessi_cost_y_e_fun_jac_ut_xt_sparsity_in(int);
 const int *lipm_opti_pessi_cost_y_e_fun_jac_ut_xt_sparsity_out(int);
 int lipm_opti_pessi_cost_y_e_fun_jac_ut_xt_n_in(void);
 int lipm_opti_pessi_cost_y_e_fun_jac_ut_xt_n_out(void);
+int lipm_opti_pessi_cost_y_e_hess(const real_t** arg, real_t** res, int* iw, real_t* w, void *mem);
+int lipm_opti_pessi_cost_y_e_hess_work(int *, int *, int *, int *);
+const int *lipm_opti_pessi_cost_y_e_hess_sparsity_in(int);
+const int *lipm_opti_pessi_cost_y_e_hess_sparsity_out(int);
+int lipm_opti_pessi_cost_y_e_hess_n_in(void);
+int lipm_opti_pessi_cost_y_e_hess_n_out(void);
 
 
 

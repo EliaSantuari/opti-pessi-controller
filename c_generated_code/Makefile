@@ -16,6 +16,7 @@ MODEL_SRC=
 
 MODEL_SRC+= lipm_opti_pessi_model/lipm_opti_pessi_dyn_disc_phi_fun.c
 MODEL_SRC+= lipm_opti_pessi_model/lipm_opti_pessi_dyn_disc_phi_fun_jac.c
+MODEL_SRC+= lipm_opti_pessi_model/lipm_opti_pessi_dyn_disc_phi_fun_jac_hess.c
 
 MODEL_OBJ := $(MODEL_SRC:.c=.o)
 # optimal control problem - mostly CasADi exports
@@ -23,15 +24,20 @@ OCP_SRC=
 
 
 OCP_SRC+= lipm_opti_pessi_constraints/lipm_opti_pessi_constr_h_0_fun_jac_uxt_zt.c
+OCP_SRC+= lipm_opti_pessi_constraints/lipm_opti_pessi_constr_h_0_fun_jac_uxt_zt_hess.c
 OCP_SRC+= lipm_opti_pessi_constraints/lipm_opti_pessi_constr_h_0_fun.c
 OCP_SRC+= lipm_opti_pessi_constraints/lipm_opti_pessi_constr_h_fun_jac_uxt_zt.c
+OCP_SRC+= lipm_opti_pessi_constraints/lipm_opti_pessi_constr_h_fun_jac_uxt_zt_hess.c
 OCP_SRC+= lipm_opti_pessi_constraints/lipm_opti_pessi_constr_h_fun.c
 OCP_SRC+= lipm_opti_pessi_cost/lipm_opti_pessi_cost_y_0_fun.c
 OCP_SRC+= lipm_opti_pessi_cost/lipm_opti_pessi_cost_y_0_fun_jac_ut_xt.c
+OCP_SRC+= lipm_opti_pessi_cost/lipm_opti_pessi_cost_y_0_hess.c
 OCP_SRC+= lipm_opti_pessi_cost/lipm_opti_pessi_cost_y_fun.c
 OCP_SRC+= lipm_opti_pessi_cost/lipm_opti_pessi_cost_y_fun_jac_ut_xt.c
+OCP_SRC+= lipm_opti_pessi_cost/lipm_opti_pessi_cost_y_hess.c
 OCP_SRC+= lipm_opti_pessi_cost/lipm_opti_pessi_cost_y_e_fun.c
 OCP_SRC+= lipm_opti_pessi_cost/lipm_opti_pessi_cost_y_e_fun_jac_ut_xt.c
+OCP_SRC+= lipm_opti_pessi_cost/lipm_opti_pessi_cost_y_e_hess.c
 
 OCP_SRC+= acados_solver_ocp_lipm_opti_pessi.c
 

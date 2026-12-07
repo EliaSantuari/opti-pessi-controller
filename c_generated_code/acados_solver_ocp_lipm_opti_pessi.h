@@ -24,7 +24,7 @@
 #define OCP_LIPM_OPTI_PESSI_NBU    26
 #define OCP_LIPM_OPTI_PESSI_NSBX   2
 #define OCP_LIPM_OPTI_PESSI_NSBU   0
-#define OCP_LIPM_OPTI_PESSI_NSH    24
+#define OCP_LIPM_OPTI_PESSI_NSH    72
 #define OCP_LIPM_OPTI_PESSI_NSH0   72
 #define OCP_LIPM_OPTI_PESSI_NSG    0
 #define OCP_LIPM_OPTI_PESSI_NSPHI  0
@@ -33,7 +33,7 @@
 #define OCP_LIPM_OPTI_PESSI_NSPHIN 0
 #define OCP_LIPM_OPTI_PESSI_NSPHI0 0
 #define OCP_LIPM_OPTI_PESSI_NSBXN  0
-#define OCP_LIPM_OPTI_PESSI_NS     26
+#define OCP_LIPM_OPTI_PESSI_NS     74
 #define OCP_LIPM_OPTI_PESSI_NS0    72
 #define OCP_LIPM_OPTI_PESSI_NSN    0
 #define OCP_LIPM_OPTI_PESSI_NG     0
@@ -81,27 +81,32 @@ typedef struct ocp_lipm_opti_pessi_solver_capsule
 
 
 
+    external_function_external_param_casadi *discr_dyn_phi_fun_jac_ut_xt_hess;
 
 
     // cost
 
     external_function_external_param_casadi *cost_y_fun;
     external_function_external_param_casadi *cost_y_fun_jac_ut_xt;
+    external_function_external_param_casadi *cost_y_hess;
 
 
 
     external_function_external_param_casadi cost_y_0_fun;
     external_function_external_param_casadi cost_y_0_fun_jac_ut_xt;
+    external_function_external_param_casadi cost_y_0_hess;
 
 
 
     external_function_external_param_casadi cost_y_e_fun;
     external_function_external_param_casadi cost_y_e_fun_jac_ut_xt;
+    external_function_external_param_casadi cost_y_e_hess;
 
 
     // constraints
     external_function_external_param_casadi *nl_constr_h_fun_jac;
     external_function_external_param_casadi *nl_constr_h_fun;
+    external_function_external_param_casadi *nl_constr_h_fun_jac_hess;
 
 
 
@@ -110,6 +115,7 @@ typedef struct ocp_lipm_opti_pessi_solver_capsule
 
     external_function_external_param_casadi nl_constr_h_0_fun_jac;
     external_function_external_param_casadi nl_constr_h_0_fun;
+    external_function_external_param_casadi nl_constr_h_0_fun_jac_hess;
 
 
 
