@@ -40,15 +40,14 @@ TOPICS = ['/monitor', '/mpc_stats', '/odom', '/opti_pessi/obstacles', '/joint_st
 LEGS = ['LF', 'RF', 'LH', 'RH']
 TRUNK = {'trunk_length': 0.647, 'trunk_width': 0.150}   # body of the robot (URDF trunk), if meta.yaml has none
 
-# Colours: status good / critical for the outcome (always with a marker shape too), categorical blue / orange
-SUCCESS, FAILED = '#0ca30c', '#d03b3b'
-BLUE, ORANGE = '#2a78d6', '#eb6834'
-GRAY, INK, INK2 = '#8a8984', '#0b0b0b', '#52514e'
+# Colours, matplotlib style, save() and the paths figure: paths_plot.py (shared with compare_sim_paths.py)
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from paths_plot import (BLUE, FAILED, GRAY, INK, INK2, ORANGE, OUTCOME_STYLE, SUCCESS,  # noqa: E402
+                        _plt, plot_paths, save)
 # acados status codes that the controller does not apply (0 success and 2 max iterations are applied)
 FAILURE_CODES = {1: 'nan', 3: 'minstep', 4: 'qp'}
 FAILURE_STYLE = {'nan': ('#d03b3b', 'NaN (1)'), 'minstep': ('#eb6834', 'min step (3)'),
                  'qp': ('#2a78d6', 'QP failure (4)'), 'other': ('#8a8a8a', 'other')}
-OUTCOME_STYLE = {'success': (SUCCESS, 'o'), 'failed': (FAILED, 'X')}
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -328,27 +327,6 @@ def write_csv(path, rows):
 # ---------------------------------------------------------------------------------------------------------------------
 # Plots
 
-def _plt():
-    import matplotlib
-    matplotlib.use('Agg')
-    import matplotlib.pyplot as plt
-    plt.rcParams.update({
-        'axes.spines.top': False, 'axes.spines.right': False, 'axes.edgecolor': GRAY, 'axes.labelcolor': INK2,
-        'xtick.color': INK2, 'ytick.color': INK2, 'axes.titlecolor': INK, 'axes.titlesize': 11,
-        'axes.grid': True, 'grid.color': '#e6e5e1', 'grid.linewidth': 0.6, 'lines.linewidth': 1.5,
-        'legend.frameon': False, 'font.size': 9})
-    return plt
-
-
-def save(fig, path):
-    """PNG (dpi 130) and a vector PDF copy with the same name (for the thesis)."""
-    fig.tight_layout()
-    fig.savefig(path, dpi=130)
-    fig.savefig(os.path.splitext(path)[0] + '.pdf')
-    import matplotlib.pyplot as plt
-    plt.close(fig)
-
-
 def jitter(speed, i, n, width=0.025):
     return speed + (i - (n - 1) / 2) * (width / max(n - 1, 1)) if n > 1 else speed
 
@@ -465,61 +443,8 @@ def plot_campaign(out_dir, rows, summary, solves_by_speed, series_list):
                      'Time to reach the goal, successful tests (bar: mean)', 'time_to_goal_mean_s', summary)
     save(fig, os.path.join(out_dir, '5_time_to_goal.png'))
 
-    # 6. Paths: one panel per speed
-    by_speed = defaultdict(list)
-    for s in series_list:
-        by_speed[s['row']['speed']].append(s)
-    n = len(by_speed)
-    if n:
-        cols = min(n, 3)
-        rows_n = math.ceil(n / cols)
-        fig, axes = plt.subplots(rows_n, cols, figsize=(5.5 * cols, 4.2 * rows_n), squeeze=False)
-        for ax in axes.flat[n:]:
-            ax.set_visible(False)
-        # colour: note of the test (e.g. leonardelli / support) when the tests have one, else the outcome;
-        # end marker: outcome (o success, X failed); star: goal
-        by_note = any(s['row'].get('note') for s in series_list)
-        notes = sorted({s['row'].get('note') or '(no note)' for s in series_list})
-        fixed = {'leonardelli': BLUE, 'support': SUCCESS}
-        others = iter([ORANGE, '#8172b3', '#c44e9c', INK2, '#3aa6a6'])
-        note_col = {n: fixed.get(n.lower()) or next(others, GRAY) for n in notes}
-
-        def colour(s):
-            return note_col[s['row'].get('note') or '(no note)'] if by_note else OUTCOME_STYLE[s['row']['outcome']][0]
-
-        goals = []
-        for ax, speed in zip(axes.flat, sorted(by_speed)):
-            for s in by_speed[speed]:
-                c = colour(s)
-                p = s['path']
-                if s['obs'].size:
-                    ax.plot(s['obs'][:, 1], s['obs'][:, 2], color=c if by_note else GRAY, lw=0.8, ls='--', alpha=0.5)
-                    ax.plot(s['obs'][0, 1], s['obs'][0, 2], marker='o', color=GRAY, markersize=6, ls='')
-                ax.plot(p['x'], p['y'], color=c, lw=1.4, alpha=0.9)
-                if p['t'].size:
-                    ax.plot(p['x'][-1], p['y'][-1], marker=OUTCOME_STYLE[s['row']['outcome']][1], color=c,
-                            markeredgecolor=INK, markersize=8, ls='', zorder=6)
-                g = s.get('goal')
-                if g is not None and np.all(np.isfinite(g[:2])):
-                    ax.plot(g[0], g[1], marker='*', color=INK, markersize=14, ls='', zorder=3)
-                    goals.append(tuple(g[:2]))
-            ax.set_title(f'obstacle {speed:.2f} m/s')
-            ax.set_xlabel('x [m]')
-            ax.set_ylabel('y [m]')
-            ax.set_aspect('equal', adjustable='datalim')
-        from matplotlib.lines import Line2D
-        if by_note:
-            handles = [Line2D([], [], color=note_col[n], lw=1.6, label=n) for n in notes]
-        else:
-            handles = [Line2D([], [], color=SUCCESS, label='success'), Line2D([], [], color=FAILED, label='failed')]
-        handles += [Line2D([], [], color=GRAY, ls='--', label='obstacle'),
-                    Line2D([], [], marker='o', color=INK2, ls='', label='end: success'),
-                    Line2D([], [], marker='X', color=INK2, ls='', label='end: failed'),
-                    Line2D([], [], marker='*', color=INK, ls='', markersize=12, label='goal')]
-        axes.flat[0].legend(handles=handles, loc='best', fontsize=8)
-        fig.suptitle('Paths of the robot\n(marker: end of the test, gray dot: obstacle at the goal command, star: goal)',
-                     fontsize=9)
-        save(fig, os.path.join(out_dir, '6_paths.png'))
+    # 6. Paths: one panel per speed (paths_plot.py)
+    plot_paths(series_list, os.path.join(out_dir, '6_paths.png'))
 
 
 def plot_solver_failures(path, rows):
