@@ -29,7 +29,7 @@ limits:
   tau_max_knee: 44.4            # Nm, KFE
 
 ocp_weights:
-  tracking_xy: 10.0      
+  tracking_xy: 100.0      
   vel_alignment: 10.0
   vel_xy: 5.0
   time_weight: 0.000001
@@ -59,7 +59,7 @@ simulation:
 heading:
   blend_dist: [0.4, 1.2]        # m, [d_near, d_far]: only goal yaw below d_near, only velocity above d_far
   yaw_tolerance: 0.10           # rad, WALK -> STANCE only if also the yaw error is below this
-  path_weight: 0.4              # 0...1, far from the goal: share of the heading cost that holds the yaw on the direction to the goal
+  path_weight: 1.0              # 0...1, far from the goal: share of the heading cost that holds the yaw on the direction to the goal
 
 
 
@@ -74,6 +74,11 @@ obstacle_types:
 obstacles:
   N_OBS_MAX: 3
   margin_kind: "support"   # leonardelli | min_max | support (pessimistic set, evaluated at the end of each step)
+  # Formulation of sim_animate.py only (model_gen.py and the C++ controller use margin_kind, opti-pessi only):
+  #   support | leonardelli  opti-pessi, 2 branches (margin_kind = this value)
+  #   robust                 pessimistic branch only, disc r + v_max t
+  #   naive                  optimistic branch only, obstacle still at its position, radius r
+  formulation: "leonardelli"
   safety_factor: 1.0            # multiplies r + margin in both branches (as the old r_dynamic * 1.8): regenerate after a change
   hard_corners: false            # robot corners (end and middle of each step) vs separating line: true HARD, false soft (as before)
   corner_penalty: 1.0e+5         # linear slack weight of the robot corners (quadratic 10x); 1e3 = old value: regenerate after a change
@@ -102,8 +107,8 @@ obstacles:
 
     # - {type: "static", pos: [0.1, 1.0], r_obs: 0.2, y_dot_max: 1.0, a_max: 1.0}
     # - {type: "dynamic", class: "human", pos: [0.1, 0.5], pos_end: [0.1, -0.7], r_obs: 0.2, speed: 0.6, y_dot_max: 1.0, a_max: 1.0}                
-    # - {type: "circular", class: "human", pos: [0.0, 0.7], center: [1.0, 0.2], r_obs: 0.2, speed: 0.8, clockwise: false, y_dot_max: 1.0, a_max: 1.0}
-    - {type: "adversarial", pos: [0.1, 0.5], r_obs: 0.2, speed: 0.3, y_dot_max: 1.0, a_max: 1.0}
+    - {type: "circular", class: "human", pos: [0.0, 0.7], center: [1.0, 0.2], r_obs: 0.2, speed: 0.8, clockwise: false, y_dot_max: 1.0, a_max: 1.0}
+    # - {type: "adversarial", pos: [0.1, 0.5], r_obs: 0.2, speed: 0.3, y_dot_max: 1.0, a_max: 1.0}
 
   random:
     count: 0                    # 0 = 0ff

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Closed-loop simulation of config.yaml (no Gazebo) + animation of robot, obstacles and opti/pessi plans.
 
-Everything comes from config/config.yaml: margin_kind, safety_factor, pos/vel_uncertainty, obstacles.instances
+Everything comes from config/config.yaml: obstacles.formulation (support | leonardelli | robust | naive), safety_factor, pos/vel_uncertainty, obstacles.instances
 (static, dynamic, circular, adversarial), robot.x_init / theta_init, horizon and limits. Change it and run again.
 The robot follows the LIPM of the OCP (the plan of the last solve), the MPC solves again every DT_SUB s.
 
@@ -24,7 +24,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 DT_SUB = 0.03      # s between two solves
 H_SIM = 0.01       # s, integration step of robot and obstacles (and collision check)
-
+FORMULATIONS = ("support", "leonardelli", "robust", "naive")     # obstacles.formulation of config.yaml
 
 class Cfg:
     def __init__(self, d):
@@ -128,6 +128,14 @@ def body(c, th, hx, hy):
     return loc @ np.array([[ct, st], [-st, ct]]) + c
 
 
+def formulation(cfg):
+    """obstacles.formulation of config.yaml (missing: opti-pessi with obstacles.margin_kind, as before)."""
+    form = getattr(cfg.obstacles, "formulation", cfg.obstacles.margin_kind)
+    if form not in FORMULATIONS:
+        raise SystemExit(f"obstacles.formulation '{form}' unknown: {' | '.join(FORMULATIONS)}")
+    return form
+
+
 def body_size(cfg):
     """Half sizes of the body box of the obstacle constraints (lipm_model.py corners), not the hips."""
     return (getattr(cfg.robot, "body_half_length", cfg.robot.off_x), getattr(cfg.robot, "body_half_width", cfg.robot.off_y))
@@ -142,8 +150,42 @@ def clearance(o_p, r, c, th, hx, hy):
 
 
 # ---------------- simulation ----------------
-def simulate(cfg, goal, t_max, noise, seed):
+def ocp_setup(cfg):
+    """OCP of obstacles.formulation: (ocp formulation of lipm_model, pessimistic flag of each branch).
+    Sets obstacles.margin_kind of cfg to the pessimistic set of the formulation."""
+    form = formulation(cfg)
+    if form in ("support", "leonardelli"):
+        ocp_form, cfg.obstacles.margin_kind = "opti_pessi", form
+    elif form == "robust":
+        ocp_form, cfg.obstacles.margin_kind = "robust", "leonardelli"
+    else:
+        ocp_form = "naive"
+    return ocp_form, {"opti_pessi": [False, True], "robust": [True], "naive": [False]}[ocp_form]
+
+
+def build_solver(cfg, goal):
+    """acados solver of obstacles.formulation, generated in /tmp/sim_animate_ocp (one process at a time)."""
     from lipm_model import create_lipm_ocp
+    ocp_form, pess = ocp_setup(cfg)
+    export = os.path.join(tempfile.gettempdir(), "sim_animate_ocp")
+    os.makedirs(export, exist_ok=True)
+    cwd = os.getcwd()
+    os.chdir(export)
+    solver = create_lipm_ocp(cfg=cfg, N=cfg.simulation.N_horizon, c_target=goal, theta_target=0.0,
+                             x_init=np.zeros(11 * len(pess)), export_dir=os.path.join(export, "c_generated_code"),
+                             formulation=ocp_form)
+    os.chdir(cwd)
+    return solver
+
+
+def simulate(cfg, goal, t_max, noise, seed, solver=None, verbose=True):
+    """Closed loop of cfg. solver: one of build_solver (same cfg and goal) to reuse it, None = generate it.
+    Returns frames, obstacles, result (dict of the run)."""
+    form = formulation(cfg)
+    ocp_form, PESS = ocp_setup(cfg)
+    nb = len(PESS)
+    i_op = PESS.index(False) if False in PESS else None     # branch drawn as "optimistic plan"
+    i_pe = PESS.index(True) if True in PESS else None       # branch drawn as "pessimistic plan"
 
     N, NO = cfg.simulation.N_horizon, cfg.obstacles.N_OBS_MAX
     kind, k_safe = cfg.obstacles.margin_kind, cfg.obstacles.safety_factor
@@ -160,13 +202,8 @@ def simulate(cfg, goal, t_max, noise, seed):
     if len(obstacles) > NO:
         raise SystemExit(f"{len(obstacles)} obstacles but N_OBS_MAX = {NO}")
 
-    export = os.path.join(tempfile.gettempdir(), "sim_animate_ocp")
-    os.makedirs(export, exist_ok=True)
-    cwd = os.getcwd()
-    os.chdir(export)
-    solver = create_lipm_ocp(cfg=cfg, N=N, c_target=goal, theta_target=0.0, x_init=np.zeros(22),
-                             export_dir=os.path.join(export, "c_generated_code"))
-    os.chdir(cwd)
+    if solver is None:
+        solver = build_solver(cfg, goal)
     lbu0, ubu0 = np.array(solver.ocp.constraints.lbu, float), np.array(solver.ocp.constraints.ubu, float)
     nb_branch = 4 + 3 * NO
     ny, nyn = solver.ocp.cost.yref.size, solver.ocp.cost.yref_e.size
@@ -178,9 +215,10 @@ def simulate(cfg, goal, t_max, noise, seed):
     x[2] = cfg.robot.theta_init
     x[6:8] = x[0:2] + hip[pairs[stance][0]]
     x[8:10] = x[0:2] + hip[pairs[stance][1]]
-    u_init = np.zeros(2 * nub)
-    u_init[7] = u_init[nub + 7] = cfg.limits.dt_max / cfg.simulation.step_per_phase
-    x_prev, u_prev = [np.concatenate([x, x]) for _ in range(N + 1)], [u_init.copy() for _ in range(N)]
+    u_init = np.zeros(nb * nub)
+    for b in range(nb):
+        u_init[nub * b + 7] = cfg.limits.dt_max / cfg.simulation.step_per_phase
+    x_prev, u_prev = [np.concatenate([x] * nb) for _ in range(N + 1)], [u_init.copy() for _ in range(N)]
     step_T = (cfg.limits.dt_min + cfg.limits.dt_max) / (2 * cfg.simulation.step_per_phase)
     t_left, new_step, u0, t = step_T, False, u_init.copy(), 0.0
     u0[4] = 0.5
@@ -198,7 +236,7 @@ def simulate(cfg, goal, t_max, noise, seed):
         th_path = bearing + math.pi if abs(math.remainder(bearing - x[2], 2 * math.pi)) > math.pi / 2 else bearing
         w_path = cfg.heading.path_weight if dist_goal > cfg.heading.blend_dist[0] else 0.0
         x[10] = 0.0
-        x0 = np.concatenate([x, x])
+        x0 = np.concatenate([x] * nb)
         solver.set(0, "lbx", x0)
         solver.set(0, "ubx", x0)
         for kk in range(N + 1):
@@ -208,12 +246,14 @@ def simulate(cfg, goal, t_max, noise, seed):
                 p += s
             solver.set(kk, "p", np.array(p + [1.0 - w_path, th_path]))
         lbu, ubu = lbu0.copy(), ubu0.copy()
-        lbu[3] = ubu[3] = lbu[3 + nb_branch] = ubu[3 + nb_branch] = max(t_left, 1e-3)
+        for b in range(nb):
+            lbu[3 + nb_branch * b] = ubu[3 + nb_branch * b] = max(t_left, 1e-3)
         solver.constraints_set(0, "lbu", lbu)
         solver.constraints_set(0, "ubu", ubu)
         yref, yref_e = np.zeros(ny), np.zeros(nyn)
-        yref[0:2] = yref[17:19] = goal
-        yref_e[0:2] = yref_e[6:8] = goal
+        for b in range(nb):
+            yref[17 * b: 17 * b + 2] = goal
+            yref_e[6 * b: 6 * b + 2] = goal
         for kk in range(N):
             solver.cost_set(kk, "yref", yref)
         solver.cost_set(N, "yref", yref_e)
@@ -221,12 +261,12 @@ def simulate(cfg, goal, t_max, noise, seed):
         # warm start (as setWarmStart): previous plan, shifted after a touchdown, hyperplanes towards the obstacles
         shift = 1 if new_step else 0
         new_step = False
-        t_node = [0.0, 0.0]
+        t_node = [0.0] * nb
         for kk in range(N):
             xp, up = x_prev[min(kk + shift, N)], u_prev[min(kk + shift, N - 1)]
-            ug, xg = np.zeros(2 * nub), xp.copy()
+            ug, xg = np.zeros(nb * nub), xp.copy()
             pp = pairs[(1 - stance + kk) % 2]
-            for br in range(2):
+            for br in range(nb):
                 ix, iu = 11 * br, nub * br
                 c = xp[ix:ix + 2]
                 ct, st = math.cos(xp[ix + 2]), math.sin(xp[ix + 2])
@@ -236,11 +276,11 @@ def simulate(cfg, goal, t_max, noise, seed):
                 for i, s in enumerate(slots):
                     y0, v0 = np.array(s[0:2]), np.array(s[5:7])
                     tt = t_node[br]
-                    tgt = y0 + v0 * tt if br == 1 else y0
+                    tgt = y0 + v0 * tt if PESS[br] == 1 else y0
                     cands = [c, hips[0], hips[1]]
                     j = int(np.argmin([np.linalg.norm(tgt - q) for q in cands]))
                     a = (tgt - cands[j]) / (np.linalg.norm(tgt - cands[j]) + 1e-5)
-                    if br == 1:
+                    if PESS[br] == 1:
                         u0_obs = -(a @ v0) + s[7]      # set of the whole step, as lipm_model.py
                         m = k_safe * (s[2] + max(margin(kind, u0_obs, tt, s[3], s[4]),
                                                  margin(kind, u0_obs, tt + ug[iu + 7], s[3], s[4])))
@@ -252,7 +292,10 @@ def simulate(cfg, goal, t_max, noise, seed):
                 xg[ix + 10] = t_node[br]
                 t_node[br] += ug[iu + 7]
             if kk == 0:
-                ug[0:8] = ug[nub:nub + 8]
+                if nb == 2:
+                    ug[0:8] = ug[nub:nub + 8]
+                else:
+                    solver.set(kk, "x", xg)
             else:
                 solver.set(kk, "x", xg)
             solver.set(kk, "u", ug)
@@ -267,16 +310,17 @@ def simulate(cfg, goal, t_max, noise, seed):
         else:                    # as the controller: keep the last good plan, restart the warm start
             fails += 1
             last_ok = False
-            x_prev = [np.concatenate([x, x]) for _ in range(N + 1)]
+            x_prev = [np.concatenate([x] * nb) for _ in range(N + 1)]
             u_prev = [u_init.copy() for _ in range(N)]
 
         frames.append(dict(
             t=t, robot=x[0:3].copy(), status=status, ms=solver.get_stats("time_tot") * 1e3,
             obs=[(o.p.copy(), o.v.copy()) for o in obstacles],
-            opti=np.array([xx[[0, 1, 2]] for xx in x_prev]), pess=np.array([xx[[11, 12, 13]] for xx in x_prev]),
             # pessimistic set of node k: whole step k, [t0 + x[10], t0 + x[10] + dt] (lipm_model.py)
-            t_start=[x_prev[kk][21] for kk in range(N)],
-            t_set=[x_prev[kk][21] + u_prev[kk][nub + 7] for kk in range(N)]))
+            opti=np.array([xx[11 * i_op: 11 * i_op + 3] for xx in x_prev]) if i_op is not None else np.zeros((0, 3)),
+            pess=np.array([xx[11 * i_pe: 11 * i_pe + 3] for xx in x_prev]) if i_pe is not None else np.zeros((0, 3)),
+            t_start=[x_prev[kk][11 * i_pe + 10] for kk in range(N)] if i_pe is not None else [],
+            t_set=[x_prev[kk][11 * i_pe + 10] + u_prev[kk][nub * i_pe + 7] for kk in range(N)] if i_pe is not None else []))
 
         # apply DT_SUB of the step: LIPM of the OCP with the CoP of u0, obstacles move
         h = min(DT_SUB, t_left)
@@ -312,10 +356,18 @@ def simulate(cfg, goal, t_max, noise, seed):
                 x[0:2] += rng.normal(0.0, noise, 2)
                 x[3:5] += rng.normal(0.0, 2 * noise, 2)
 
-    print(f"\n{kind}, k = {k_safe}: {'GOAL in %.1f s' % t if reached else 'goal NOT reached (%.0f s)' % t_max}, "
-          f"min clearance {min_clear:+.3f} m{'  COLLISION' if min_clear < 0 else ''}, failed solves {fails}, "
-          f"mean solve {np.mean([f['ms'] for f in frames]):.1f} ms")
-    return frames, obstacles
+    solve_ms = np.array([f["ms"] for f in frames])
+    if verbose:
+        print(f"\n{form}, k = {k_safe}: {'GOAL in %.1f s' % t if reached else 'goal NOT reached (%.0f s)' % t_max}, "
+              f"min clearance {min_clear:+.3f} m{'  COLLISION' if min_clear < 0 else ''}, failed solves {fails}, "
+              f"mean solve {solve_ms.mean() if solve_ms.size else float('nan'):.1f} ms")
+    result = dict(formulation=form, reached=reached, time=t if reached else float("nan"), sim_time=t,
+                  min_clear=float(min_clear), collided=bool(min_clear < 0), fails=fails,
+                  solve_mean_ms=float(solve_ms.mean()) if solve_ms.size else float("nan"),
+                  solve_p95_ms=float(np.percentile(solve_ms, 95)) if solve_ms.size else float("nan"),
+                  solve_max_ms=float(solve_ms.max()) if solve_ms.size else float("nan"),
+                  final_goal_dist=float(np.linalg.norm(goal - x[0:2])))
+    return frames, obstacles, result
 
 
 # ---------------- animation ----------------
@@ -381,7 +433,7 @@ def animate(cfg, goal, frames, obstacles, speed, save):
             pred.set_data([p[0] + v[0] * ts for ts in f["t_set"]], [p[1] + v[1] * ts for ts in f["t_set"]])
             otrail.set_data([g["obs"][obstacles.index(o)][0][0] for g in frames[:i + 1]],
                             [g["obs"][obstacles.index(o)][0][1] for g in frames[:i + 1]])
-        title.set_text(f"{kind}, k = {k}   t = {f['t']:5.2f} s   clearance {cl:+.2f} m   "
+        title.set_text(f"{formulation(cfg)}, k = {k}   t = {f['t']:5.2f} s   clearance {cl:+.2f} m   "
                        f"solver status {f['status']}   {f['ms']:.0f} ms")
         title.set_color("#c62828" if cl < 0 else "k")
         return []
@@ -406,7 +458,7 @@ def main():
 
     cfg = Cfg(yaml.safe_load(open(args.config)))
     goal = np.array(args.goal)
-    frames, obstacles = simulate(cfg, goal, args.t_max, args.noise, args.seed)
+    frames, obstacles, _ = simulate(cfg, goal, args.t_max, args.noise, args.seed)
     animate(cfg, goal, frames, obstacles, args.speed, args.save)
 
 

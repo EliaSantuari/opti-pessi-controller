@@ -47,7 +47,21 @@ def create_lipm_ocp(
         theta_target=0.0,
         x_init=np.zeros(22),
         export_dir=None,
+        formulation="opti_pessi",
     ) -> AcadosOcpSolver:
+
+    # Branches of the OCP: (name, pessimistic?)
+    # opti_pessi: optimistic + pessimistic
+    # naive: optimistic only
+    # robust: pessimistic only
+    BRANCHES = {"opti_pessi":   (("op", False), ("pe", True)),
+                "naive":        (("op", False),),
+                "robust":       (("pe", True),)}
+    branches = BRANCHES[formulation]
+    nb = len(branches)
+    if x_init is None:
+        x_init = np.zeros(11 * nb)
+
  
     #### CONFIGURATION ####
     # ---- Hip offsets ---
@@ -71,16 +85,14 @@ def create_lipm_ocp(
         cfg.ocp_weights.alpha_weight,                           # 15: Alpha
         cfg.ocp_weights.dt_weight,                              # 16: dt
     ]
-    # Regularization weight for the pessimistic branch to avoid null-space explosion
-    W_diag_pe = [w * 1e-3 for w in W_diag_op] 
-    # cost_y_expr_e_op = cs.vertcat(c_op, c_dot_op, theta_dot_op, x_op[10])
     W_end_op = [
         cfg.ocp_weights.tracking_xy, cfg.ocp_weights.tracking_xy,
         cfg.ocp_weights.vel_xy, cfg.ocp_weights.vel_xy,
         cfg.ocp_weights.yaw_rate, 
         cfg.ocp_weights.time_weight
     ]
-    W_end_pe = [w * 1e-3 for w in W_end_op]
+    # first branch = plan that is applied (full weights), the other branch only for regularization
+    scale = [1.0] + [1e-3] * (nb - 1)
 
     # HEADING: [cos(th) - cos(th_goal), sin(th) - sin(th_goal)], appended after both branches (the indices of
     # yref used by the controller do not change). Same weight on intermediate and terminal nodes
@@ -141,14 +153,12 @@ def create_lipm_ocp(
     #### MODEL AND OCP ####
 
     # Variables and parameters
-    x_op = cs.SX.sym('x_op', 11) # cx, cy, theta, cdotx, cdoty, thetadot, p0x, p0y, p1x, p1y, time
-    x_pe = cs.SX.sym('x_pe', 11)
-    x = cs.vertcat(x_op, x_pe)
+    xs = [cs.SX.sym(f'x_{n}', 11) for n, _ in branches] # cx, cy, theta, cdotx, cdoty, thetadot, p0x, p0y, p1x, p1y, time
+    x = cs.vertcat(*xs)
 
     n_u = 8 + (3 * cfg.obstacles.N_OBS_MAX)
-    u_op = cs.SX.sym('u_op' ,n_u) # p0next_x, p0next_y, p1next_x, p1next_y, alpha, beta, gamma, dt, ax, ay, b
-    u_pe = cs.SX.sym('u_pe', n_u)
-    u = cs.vertcat(u_op, u_pe)
+    us = [cs.SX.sym(f'u_{n}', n_u) for n, _ in branches] # p0next_x, p0next_y, p1next_x, p1next_y, alpha, beta, gamma, dt, ax, ay, b
+    u = cs.vertcat(*us)
 
     # 4 hips_off, (x, y, r, v_max, a_max, vx, vy, e_v, t0) for each obs, (s_align, theta_goal) for the heading
     n_p = 4 + (9 * cfg.obstacles.N_OBS_MAX) + 2
@@ -215,15 +225,13 @@ def create_lipm_ocp(
         return x_next, c_next, theta_next, f0, f1
 
     # Compute the evolution of both worlds
-    x_next_op, c_next_op, theta_next_op, f0_op, f1_op = compute_dynamic(x_op, u_op)
-    x_next_pe, c_next_pe, theta_next_pe, f0_pe, f1_pe = compute_dynamic(x_pe, u_pe)
-
-    x_next = cs.vertcat(x_next_op, x_next_pe)
+    dyn = [compute_dynamic(xb, ub) for xb, ub in zip(xs, us)]
+    x_next = cs.vertcat(*[d[0] for d in dyn])
 
     # Create the Acados Model
     model = AcadosModel()
     model.x, model.u, model.p, model.disc_dyn_expr = x, u, p_sym, x_next
-    model.name = "lipm_opti_pessi" 
+    model.name = "lipm_opti_pessi" if formulation == "opti_pessi" else f"lipm_{formulation}" 
 
     ocp = AcadosOcp()
     ocp.model = model
@@ -231,99 +239,44 @@ def create_lipm_ocp(
     ocp.solver_options.tf = N * 0.05 
 
     # --- COST FUNCTION FOR OPTIMISTIC BRANCH (Main Objective) ---
-    c_op, theta_op = x_op[0:2], x_op[2]
-    c_dot_op, theta_dot_op = x_op[3:5], x_op[5]
-    p0_op, p1_op = x_op[6:8], x_op[8:10]
-    p0_next_op, p1_next_op = u_op[0:2], u_op[2:4]
+    def branch_cost(x_b, u_b, c_next_b, theta_next_b):
+        c, theta = x_b[0:2], x_b[2]
+        c_dot, theta_dot = x_b[3:5], x_b[5]
+        p0, p1 = x_b[6:8], x_b[8:10]
+        p0_next, p1_next = u_b[0:2], u_b[2:4]
+        
+        R = cs.vertcat(cs.horzcat(cs.cos(theta_next_b), -cs.sin(theta_next_b)),
+                       cs.horzcat(cs.sin(theta_next_b), cs.cos(theta_next_b)))
 
-    # Rotation matrix
-    R_theta_op = cs.vertcat(
-        cs.horzcat(cs.cos(theta_next_op), -cs.sin(theta_next_op)),
-        cs.horzcat(cs.sin(theta_next_op), cs.cos(theta_next_op))
-    )
+        hip0_next, hip1_next = c_next_b + R @ hip_offset0, c_next_b + R @ hip_offset1 
 
-    # Hip next position in the global frame
-    hip0_expr_next_op = c_next_op + R_theta_op @ hip_offset0
-    hip1_expr_next_op = c_next_op + R_theta_op @ hip_offset1
+        # --- Vel heading --- 
+        vel_err = sqrt_align * (-c_dot[0] * cs.sin(theta) + c_dot[1] * cs.cos(theta))
+        head_err = sqrt_goal * cs.vertcat(cs.cos(theta) - cs.cos(theta_goal), cs.sin(theta) - cs.sin(theta_goal))
+        
+        y = cs.vertcat(c, vel_err, c_dot, theta_dot, x_b[10], 
+                       p0_next - p0, p1_next - p1,                  # anti-skating
+                       p0_next - hip0_next, p1_next - hip1_next,    # Penalize distance from the shoulder (posture)
+                       u_b[4] - 0.5, u_b[7] - dt_nominal)
+        y_e = cs.vertcat(c, c_dot, theta_dot, x_b[10])
 
-    # --- Vel heading ---
-    # ((vx^2+vy^2)cos(theta)^2-vx^2)^2 + ((vx^2+vy^2)sin(theta)^2-vy^2)^2
-    vx_op, vy_op = c_dot_op[0], c_dot_op[1]
-    # v_sq_op = vx_op**2 + vy_op**2
-    # vel_err_op = (v_sq_op*(cs.cos(theta_op))**2-vx_op**2)**2+(v_sq_op*(cs.sin(theta_op))**2-vy_op**2)**2
-    vel_err_op = sqrt_align * (-vx_op * cs.sin(theta_op) + vy_op * cs.cos(theta_op))
-    head_err_op = sqrt_goal * cs.vertcat(cs.cos(theta_op) - cs.cos(theta_goal), cs.sin(theta_op) - cs.sin(theta_goal))
+        return y, y_e, head_err
 
+    costs = [branch_cost(xb, ub, d[1], d[2]) for xb, ub, d in zip(xs, us, dyn)]
+    model.cost_y_expr = cs.vertcat(*[cc[0] for cc in costs], *[cc[2] for cc in costs])
+    model.cost_y_expr_e = cs.vertcat(*[cc[1] for cc in costs], *[cc[2] for cc in costs])
 
-    # COSTS
-    delta_p0_move_op = p0_next_op - p0_op  # anti-skating
-    delta_p1_move_op = p1_next_op - p1_op
-    hip_err_0_op = p0_next_op - hip0_expr_next_op # Penalize distance from the shoulder
-    hip_err_1_op = p1_next_op - hip1_expr_next_op
-    
-
-    cost_y_expr_op = cs.vertcat(
-        c_op, vel_err_op, c_dot_op, theta_dot_op, x_op[10],
-        delta_p0_move_op, delta_p1_move_op, 
-        hip_err_0_op, hip_err_1_op, 
-        u_op[4] - 0.5, u_op[7] - dt_nominal
-    )
-    cost_y_expr_e_op = cs.vertcat(c_op, c_dot_op, theta_dot_op, x_op[10])
-
-    # --- COST FUNCTION FOR PESSIMISTIC BRANCH (Regularization) ---
-    c_pe, theta_pe = x_pe[0:2], x_pe[2]
-    c_dot_pe, theta_dot_pe = x_pe[3:5], x_pe[5]
-    p0_pe, p1_pe = x_pe[6:8], x_pe[8:10]
-    p0_next_pe, p1_next_pe = u_pe[0:2], u_pe[2:4]
-
-    R_theta_pe = cs.vertcat(
-        cs.horzcat(cs.cos(theta_next_pe), -cs.sin(theta_next_pe)),
-        cs.horzcat(cs.sin(theta_next_pe), cs.cos(theta_next_pe))
-    )
-    hip0_expr_next_pe = c_next_pe + R_theta_pe @ hip_offset0
-    hip1_expr_next_pe = c_next_pe + R_theta_pe @ hip_offset1
-
-    vx_pe, vy_pe = c_dot_pe[0], c_dot_pe[1]
-    # v_sq_pe = vx_pe**2 + vy_pe**2
-    # vel_err_pe = (v_sq_pe*(cs.cos(theta_pe))**2-vx_pe**2)**2+(v_sq_pe*(cs.sin(theta_pe))**2-vy_pe**2)**2
-    vel_err_pe = sqrt_align * (-vx_pe * cs.sin(theta_pe) + vy_pe * cs.cos(theta_pe))
-    head_err_pe = sqrt_goal * cs.vertcat(cs.cos(theta_pe) - cs.cos(theta_goal), cs.sin(theta_pe) - cs.sin(theta_goal))
-
-    delta_p0_move_pe = p0_next_pe - p0_pe  
-    delta_p1_move_pe = p1_next_pe - p1_pe
-    hip_err_0_pe = p0_next_pe - hip0_expr_next_pe 
-    hip_err_1_pe = p1_next_pe - hip1_expr_next_pe
-    
-
-    cost_y_expr_pe = cs.vertcat(
-        c_pe, vel_err_pe, c_dot_pe, theta_dot_pe, x_pe[10],
-        delta_p0_move_pe, delta_p1_move_pe, 
-        hip_err_0_pe, hip_err_1_pe, 
-        u_pe[4] - 0.5, u_pe[7] - dt_nominal
-    )
-    cost_y_expr_e_pe = cs.vertcat(c_pe, c_dot_pe, theta_dot_pe, x_pe[10])
-
-    # Combine Expressions (17 + 17 + 2 + 2 = 38 for intermediate, 6 + 6 + 2 + 2 = 16 for terminal)
-    # HEADING residuals at the end: indices 0-1 / 17-18 (yref) and 0-1 / 6-7 (yref_e) of the CoM do not change
-    # Define cost function: (y-y_ref).T W (y-y_ref)
-    model.cost_y_expr = cs.vertcat(cost_y_expr_op, cost_y_expr_pe, head_err_op, head_err_pe)
-    model.cost_y_expr_e = cs.vertcat(cost_y_expr_e_op, cost_y_expr_e_pe, head_err_op, head_err_pe)
-
-    
-    
     ocp.cost.cost_type = 'NONLINEAR_LS'
     ocp.cost.cost_type_e = 'NONLINEAR_LS'
-    ocp.cost.W = np.diag(W_diag_op + W_diag_pe + W_head + W_head_pe)
-    ocp.cost.W_e = np.diag(W_end_op + W_end_pe + W_head + W_head_pe)
+    ocp.cost.W = np.diag([w * s for s in scale for w in W_diag_op] + [w * s for s in scale for w in W_head])
+    ocp.cost.W_e = np.diag([w * s for s in scale for w in W_end_op] + [w * s for s in scale for w in W_head])  
+  
 
-    # Reference (Updated lengths), heading reference is 0 (theta_goal is in the residual)
-    y_ref = np.zeros(38)
-    y_ref[:2] = c_target
-    y_ref[17:19] = c_target
-    
-    y_ref_e = np.zeros(16)
-    y_ref_e[:2] = c_target
-    y_ref_e[6:8] = c_target
+    # reference: goal on the CoM of every branch (17 / 6 residuals per branch, then 2 of heading per branch)
+    y_ref, y_ref_e = np.zeros(19 * nb), np.zeros(8 * nb)
+    for i in range(nb):
+        y_ref[17 * i: 17 * i + 2] = c_target
+        y_ref_e[6 * i : 6 * i + 2] = c_target
 
     ocp.cost.yref, ocp.cost.yref_e = y_ref, y_ref_e
 
@@ -424,35 +377,33 @@ def create_lipm_ocp(
         
         return cs.vertcat(h_dist0_curr, h_dist1_curr, h_dist0_next, h_dist1_next, fric0, fric1, *eq_obs_all, v_loc_x, v_loc_y)
 
-    # 1. Optimistic uses fixed nominal radius
-    con_op = compute_constraints(x_op, u_op, c_next_op, theta_next_op, f0_op, f1_op, p_sym)
+    cons = [compute_constraints(xb, ub, d[1], d[2], d[3], d[4], p_sym, is_pessimistic=pess) for xb, ub, d, (_, pess), in zip(xs, us, dyn, branches)]
+    model.con_h_expr = cs.vertcat(*cons)
 
-    # 2. Pessimistic uses dynamic growing radius
-    con_pe = compute_constraints(x_pe, u_pe, c_next_pe, theta_next_pe, f0_pe, f1_pe, p_sym, is_pessimistic=True)
-
-    model.con_h_expr = cs.vertcat(con_op, con_pe)
+    # opti_pessi: 8 physical controls of the two branches equal at node 0;
+    # one branch: nothing to couple
+    n_couple = 8 if nb == 2 else 0
+    if nb == 2:
+        model.con_h_expr_0 = cs.vertcat(us[0][0:8] - us[1][0:8], *cons)
+    else:
+        model.con_h_expr_0 = cs.vertcat(*cons)
     
-    # Decouple separating planes: Only the physical 8 controls are forced equal at node 0
-    u_diff = u_op[0:8] - u_pe[0:8] # 8 equations
-    model.con_h_expr_0 = cs.vertcat(u_diff, con_op, con_pe)
 
     # Limits
     lh_branch = lh_robot + lh_obs + lh_vel
-    ocp.constraints.lh = np.array(lh_branch + lh_branch)
-    
     uh_branch = uh_robot + uh_obs + uh_vel
-    ocp.constraints.uh = np.array(uh_branch + uh_branch)
-
+    ocp.constraints.lh = np.array(lh_branch * nb)
+    ocp.constraints.uh = np.array(uh_branch * nb)
     # Initial constraints (36 equations: 8 for u_diff == 0 + 28)
-    ocp.constraints.lh_0 = np.array([0.0]*8 + lh_branch + lh_branch)
-    ocp.constraints.uh_0 = np.array([0.0]*8 + uh_branch + uh_branch)
+    ocp.constraints.lh_0 = np.array([0.0] * n_couple + lh_branch * nb)
+    ocp.constraints.uh_0 = np.array([0.0] * n_couple + uh_branch * nb)
 
     # Constraints on States
     ocp.constraints.x0 = x_init
-    ocp.constraints.lbx = np.array(bnd_x + bnd_x) 
-    ocp.constraints.ubx = np.array(BND_X + BND_X)
-    # theta_dot (5, 16) and time (10, 21)
-    ocp.constraints.idxbx = np.array([5, 10, 16, 21]) 
+    ocp.constraints.lbx = np.array(bnd_x * nb) 
+    ocp.constraints.ubx = np.array(BND_X * nb)
+    # theta_dot (5, 16) and time (10, 21) for each branch
+    ocp.constraints.idxbx = np.array([j + 11 * i for i in range(nb) for j in (5, 10)])
 
     # ---- Soft Constraints (Slack Variables) -----
     # acados manage the soft constraints as SLACK VARIABLES
@@ -492,7 +443,7 @@ def create_lipm_ocp(
         w = dict(Zu=[1e4]*4 + Zu_obs + [1e3]*2, zu=[1e3]*4 + zu_obs + [1e2]*2,
                  Zl=[0.0]*4 + [0.0]*n_soft_collision + [1e3]*2, zl=[0.0]*4 + [0.0]*n_soft_collision + [1e2]*2)
         # Unify opt and pes
-        return idx + [i + n_h_branc for i in idx], w
+        return [j + n_h_branc * i for i in range(nb) for j in idx], w
 
     idxsh_total, w_sh = soft_layout(soft_obs_offsets)        # nodes 1..N-1
     idxsh_total_0, w_sh_0 = soft_layout(SOFT_ALL)            # node 0
@@ -501,40 +452,37 @@ def create_lipm_ocp(
 
     # These are the weights for the limits (upper and lower) of soft constraints
     # softening only the weight on theta_dot
-    Zu_sbx = [1e3]*2
-    zu_sbx = [1e2]*2
-    Zl_sbx = [1e3]*2
-    zl_sbx = [1e2]*2
+    Zu_sbx = [1e3]*nb
+    zu_sbx = [1e2]*nb
+    Zl_sbx = [1e3]*nb
+    zl_sbx = [1e2]*nb
 
     
-    ocp.cost.Zu = np.array(Zu_sbx + Zu_sh_branch + Zu_sh_branch)
-    ocp.cost.zu = np.array(zu_sbx + zu_sh_branch + zu_sh_branch)
-    ocp.cost.Zl = np.array(Zl_sbx + Zl_sh_branch + Zl_sh_branch)
-    ocp.cost.zl = np.array(zl_sbx + zl_sh_branch + zl_sh_branch)
+    ocp.cost.Zu = np.array(Zu_sbx + Zu_sh_branch * nb)
+    ocp.cost.zu = np.array(zu_sbx + zu_sh_branch * nb)
+    ocp.cost.Zl = np.array(Zl_sbx + Zl_sh_branch * nb)
+    ocp.cost.zl = np.array(zl_sbx + zl_sh_branch * nb)
 
     # Node 0 soft weights (states are fixed, only nonlinear active)
-    ocp.cost.Zu_0 = np.array(w_sh_0["Zu"] + w_sh_0["Zu"])
-    ocp.cost.zu_0 = np.array(w_sh_0["zu"] + w_sh_0["zu"])
-    ocp.cost.Zl_0 = np.array(w_sh_0["Zl"] + w_sh_0["Zl"])
-    ocp.cost.zl_0 = np.array(w_sh_0["zl"] + w_sh_0["zl"])
+    ocp.cost.Zu_0 = np.array(w_sh_0["Zu"] * nb)
+    ocp.cost.zu_0 = np.array(w_sh_0["zu"] * nb)
+    ocp.cost.Zl_0 = np.array(w_sh_0["Zl"] * nb)
+    ocp.cost.zl_0 = np.array(w_sh_0["zl"] * nb)
 
 
     # Soft constraints on state limits
     # Skip the first 8 decoupling eqns for node 0
-    ocp.constraints.idxsh_0 = np.array([i + 8 for i in idxsh_total_0])
+    ocp.constraints.idxsh_0 = np.array([i + n_couple for i in idxsh_total_0])
     # theta_dot is now index 0 for op and 2 for pe
-    ocp.constraints.idxsbx = np.array([0, 2])
+    ocp.constraints.idxsbx = np.array([2 * i for i in range(nb)])
 
     
 
     # Constraint on Controls
-    idxbu_op = list(range(4, n_u)) # Skip p0x, p0y, p1x, p1y
-    idxbu_pe = [i + n_u for i in idxbu_op]
-
-
-    ocp.constraints.lbu = np.array(bnd_u_min + bnd_u_min)
-    ocp.constraints.ubu = np.array(bnd_u_max + bnd_u_max)
-    ocp.constraints.idxbu = np.array(idxbu_op + idxbu_pe)
+    idxbu_branch = list(range(4, n_u)) # Skip p0x, p0y, p1x, p1y
+    ocp.constraints.lbu = np.array(bnd_u_min * nb)
+    ocp.constraints.ubu = np.array(bnd_u_max * nb)
+    ocp.constraints.idxbu = np.array([j + n_u * i for i in range(nb) for j in idxbu_branch])
 
     # Default: face the velocity (s_align = 1), theta_goal = theta_target
     ocp.parameter_values = np.zeros(n_p)
@@ -563,7 +511,7 @@ def create_lipm_ocp(
 
 
     # Fixed name for acados generated code
-    ocp.name = "ocp_lipm_opti_pessi"
+    ocp.name = "ocp_lipm_opti_pessi" if formulation == "opti_pessi" else f"ocp_lipm_{formulation}"
 
     # Automatically export c_generated_code to cpp work space
     # export_dir: default c_generated_code of the controller, closed_loop_test.py uses a temporary folder
