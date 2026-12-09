@@ -32,7 +32,7 @@ sys.path.insert(0, HERE)
 from sim_animate import FORMULATIONS, Cfg, build_solver, simulate  # noqa: E402
 
 GOAL = np.array([1.0, 0.2])
-R_CIRCLE = (0.45, 5.0)        # m, radius of the circle of the obstacle
+R_CIRCLE = (0.45, 2.0)        # m, radius of the circle of the obstacle
 SQUARE = 7.0                  # m, side of the square of the robot start
 MIN_DIST_OBS = 0.60           # m, robot start - obstacle centre
 T_MAX = 30.0                  # s per run
@@ -94,7 +94,7 @@ def main():
         print(f"[{i + 1:3d}/{args.n}] v={r['speed']:.2f} R={r['radius']:.2f}  "
               f"{'GOAL %5.1f s' % res['time'] if res['reached'] else 'NO GOAL     '}  "
               f"min dist {res['min_clear']:+.3f} m{'  COLLISION' if res['collided'] else ''}  "
-              f"solve {res['solve_mean_ms']:.1f} ms  fails {res['fails']}", flush=True)
+              f"solve {res['solve_mean_ms']:.1f} +- {res['solve_std_ms']:.1f} ms  fails {res['fails']}", flush=True)
         with open(out_csv, "w", newline="") as f:          # after every run: a stopped campaign keeps its rows
             w = csv.DictWriter(f, fieldnames=list(rows[0]))
             w.writeheader()
@@ -112,8 +112,16 @@ def main():
            f"mean {-np.mean([r['min_clear'] for r in coll]) * 100:.1f} cm" if coll else ""))
     print(f"min distance        {np.mean([r['min_clear'] for r in rows]):.3f} m mean, "
           f"{min(r['min_clear'] for r in rows):+.3f} m worst")
-    print(f"solve time          {np.mean([r['solve_mean_ms'] for r in rows]):.1f} ms mean, "
-          f"p95 {np.mean([r['solve_p95_ms'] for r in rows]):.1f} ms, max {max(r['solve_max_ms'] for r in rows):.1f} ms")
+    # all the solves of all the runs together: mean and std from mean, std and number of solves of each run
+    sv = [r for r in rows if r["solve_n"] > 0]
+    n_tot = sum(r["solve_n"] for r in sv)
+    m_all = sum(r["solve_n"] * r["solve_mean_ms"] for r in sv) / n_tot
+    s_all = math.sqrt(max(sum(r["solve_n"] * (r["solve_std_ms"]**2 + r["solve_mean_ms"]**2) for r in sv) / n_tot
+                          - m_all**2, 0.0))
+    print(f"solve time          {m_all:.1f} +- {s_all:.1f} ms (all {n_tot} solves), "
+          f"p95 {np.mean([r['solve_p95_ms'] for r in sv]):.1f} ms, max {max(r['solve_max_ms'] for r in sv):.1f} ms")
+    print(f"  mean per run      {np.mean([r['solve_mean_ms'] for r in sv]):.1f} +- "
+          f"{np.std([r['solve_mean_ms'] for r in sv]):.1f} ms (std between the runs)")
     print(f"failed solves       {sum(r['fails'] for r in rows)} in {sum(r['fails'] > 0 for r in rows)} runs")
     print(f"rows: {out_csv}")
 

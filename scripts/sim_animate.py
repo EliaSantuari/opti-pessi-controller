@@ -364,7 +364,9 @@ def simulate(cfg, goal, t_max, noise, seed, solver=None, verbose=True):
               f"mean solve {solve_ms.mean() if solve_ms.size else float('nan'):.1f} ms")
     result = dict(formulation=form, reached=reached, time=t if reached else float("nan"), sim_time=t,
                   min_clear=float(min_clear), collided=bool(min_clear < 0), fails=fails,
+                  solve_n=int(solve_ms.size),
                   solve_mean_ms=float(solve_ms.mean()) if solve_ms.size else float("nan"),
+                  solve_std_ms=float(solve_ms.std()) if solve_ms.size else float("nan"),
                   solve_p95_ms=float(np.percentile(solve_ms, 95)) if solve_ms.size else float("nan"),
                   solve_max_ms=float(solve_ms.max()) if solve_ms.size else float("nan"),
                   final_goal_dist=float(np.linalg.norm(goal - x[0:2])), final_pose=[float(v) for v in x[0:3]])
