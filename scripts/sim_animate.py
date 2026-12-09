@@ -12,6 +12,7 @@ The robot follows the LIPM of the OCP (the plan of the last solve), the MPC solv
 The OCP is generated in /tmp/sim_animate_ocp (c_generated_code is not touched).
 """
 import argparse
+import json
 import math
 import os
 import sys
@@ -366,7 +367,7 @@ def simulate(cfg, goal, t_max, noise, seed, solver=None, verbose=True):
                   solve_mean_ms=float(solve_ms.mean()) if solve_ms.size else float("nan"),
                   solve_p95_ms=float(np.percentile(solve_ms, 95)) if solve_ms.size else float("nan"),
                   solve_max_ms=float(solve_ms.max()) if solve_ms.size else float("nan"),
-                  final_goal_dist=float(np.linalg.norm(goal - x[0:2])))
+                  final_goal_dist=float(np.linalg.norm(goal - x[0:2])), final_pose=[float(v) for v in x[0:3]])
     return frames, obstacles, result
 
 
@@ -454,12 +455,38 @@ def main():
     ap.add_argument("--speed", type=float, default=1.0, help="playback speed (0.5 = half speed)")
     ap.add_argument("--save", default=None, help="also write the animation to this .gif")
     ap.add_argument("--config", default=os.path.join(HERE, "..", "config", "config.yaml"))
+    ap.add_argument("--record", default=None,
+                    help="write the paths of robot and obstacles to this .json (compare_sim_paths.py)")
+    ap.add_argument("--note", default=None, help="label of the run in the comparison (default: the formulation)")
+    ap.add_argument("--no-anim", action="store_true", help="no animation window (e.g. only --record)")
     args = ap.parse_args()
 
-    cfg = Cfg(yaml.safe_load(open(args.config)))
+    raw = yaml.safe_load(open(args.config))
+    cfg = Cfg(raw)
     goal = np.array(args.goal)
-    frames, obstacles, _ = simulate(cfg, goal, args.t_max, args.noise, args.seed)
-    animate(cfg, goal, frames, obstacles, args.speed, args.save)
+    frames, obstacles, result = simulate(cfg, goal, args.t_max, args.noise, args.seed)
+    if args.record:
+        record(args.record, raw, goal, frames, result, args.note)
+    if not args.no_anim:
+        animate(cfg, goal, frames, obstacles, args.speed, args.save)
+
+
+def record(path, raw, goal, frames, result, note=None):
+    """Paths of one run for compare_sim_paths.py: robot CoM and yaw, obstacles (t, x, y), goal, outcome, config."""
+    t = [f["t"] for f in frames] + [result["sim_time"]]
+    robot = [f["robot"].tolist() for f in frames] + [result["final_pose"]]
+    n_obs = len(frames[0]["obs"]) if frames else 0
+    obs = [[[f["t"], *f["obs"][i][0].tolist()] for f in frames] for i in range(n_obs)]
+    inst = (raw["obstacles"].get("instances") or [{}])[0]
+    data = dict(note=note or result["formulation"], formulation=result["formulation"], goal=goal.tolist(),
+                start=robot[0][:2] if robot else None, obstacle_speed=float(inst.get("speed", 0.0)),
+                outcome="success" if result["reached"] else "failed", result=result,
+                path=dict(t=t, x=[r[0] for r in robot], y=[r[1] for r in robot], yaw=[r[2] for r in robot]),
+                obs=obs, config=raw)
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "w") as f:
+        json.dump(data, f)
+    print(f"paths written to {path}")
 
 
 if __name__ == "__main__":
