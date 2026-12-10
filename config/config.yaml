@@ -78,7 +78,11 @@ obstacles:
   #   support | leonardelli  opti-pessi, 2 branches (margin_kind = this value)
   #   robust                 pessimistic branch only, disc r + v_max t
   #   naive                  optimistic branch only, obstacle still at its position, radius r
-  formulation: "leonardelli"
+  #   scenario               one branch, half-planes of sampled obstacle positions (scenario-based MPC, de Groot 2021)
+  formulation: "support"
+  # Scenario-based MPC (formulation: scenario, scenario_sampling.py): obstacle with constant acceleration uniform in
+  # |a| <= a_max, speed <= v_max; S samples per node from eps, beta, s_bar = M; the M closest ones enter the OCP
+  scenario: {eps: 0.05, beta: 1.0e-6, M: 10, seed: 0}
   safety_factor: 1.0            # multiplies r + margin in both branches (as the old r_dynamic * 1.8): regenerate after a change
   hard_corners: false            # robot corners (end and middle of each step) vs separating line: true HARD, false soft (as before)
   corner_penalty: 1.0e+5         # linear slack weight of the robot corners (quadratic 10x); 1e3 = old value: regenerate after a change
@@ -105,8 +109,8 @@ obstacles:
     # E head-on
     # - {type: "dynamic", class: "human", pos: [5.0, 0.1], pos_end: [-4.0, 0.1], r_obs: 0.2, speed: 0.8, y_dot_max: 1.0, a_max: 1.0}
 
-    - {type: "static", pos: [0.1, 0.7], r_obs: 0.2, y_dot_max: 1.0, a_max: 1.0}
-    # - {type: "dynamic", class: "human", pos: [0.1, 0.5], pos_end: [0.1, -0.7], r_obs: 0.2, speed: 0.6, y_dot_max: 1.0, a_max: 1.0}                
+    # - {type: "static", pos: [0.1, 0.7], r_obs: 0.2, y_dot_max: 1.0, a_max: 1.0}
+    - {type: "dynamic", class: "human", pos: [0.1, 0.5], pos_end: [0.1, -0.7], r_obs: 0.2, speed: 1.0, y_dot_max: 1.0, a_max: 1.0}                
     # - {type: "circular", class: "human", pos: [0.0, 0.7], center: [1.0, 0.2], r_obs: 0.2, speed: 0.8, clockwise: false, y_dot_max: 1.0, a_max: 1.0}
     # - {type: "adversarial", pos: [0.1, 0.5], r_obs: 0.2, speed: 0.5, y_dot_max: 1.0, a_max: 1.0}
 

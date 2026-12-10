@@ -17,6 +17,7 @@ import math
 import os
 import sys
 import tempfile
+import time
 
 import numpy as np
 import yaml
@@ -25,7 +26,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 DT_SUB = 0.03      # s between two solves
 H_SIM = 0.01       # s, integration step of robot and obstacles (and collision check)
-FORMULATIONS = ("support", "leonardelli", "robust", "naive")     # obstacles.formulation of config.yaml
+FORMULATIONS = ("support", "leonardelli", "robust", "naive", "scenario")     # obstacles.formulation of config.yaml
 
 class Cfg:
     def __init__(self, d):
@@ -160,8 +161,16 @@ def ocp_setup(cfg):
     elif form == "robust":
         ocp_form, cfg.obstacles.margin_kind = "robust", "leonardelli"
     else:
-        ocp_form = "naive"
-    return ocp_form, {"opti_pessi": [False, True], "robust": [True], "naive": [False]}[ocp_form]
+        ocp_form = form                     # naive | scenario
+    return ocp_form, {"opti_pessi": [False, True], "robust": [True], "naive": [False], "scenario": [False]}[ocp_form]
+
+
+def scenario_cfg(cfg):
+    """obstacles.scenario of config.yaml: eps, beta, M, seed (defaults 0.05, 1e-6, 10, 0)."""
+    sc = getattr(cfg.obstacles, "scenario", None)
+    get = (lambda k, d: getattr(sc, k, d)) if sc is not None else (lambda k, d: d)
+    return dict(eps=float(get("eps", 0.05)), beta=float(get("beta", 1e-6)), M=int(get("M", 10)), R=int(get("R", 0)),
+                seed=int(get("seed", 0)), sigma=float(get("sigma", 0.0)))
 
 
 def build_solver(cfg, goal):
@@ -190,7 +199,8 @@ def simulate(cfg, goal, t_max, noise, seed, solver=None, verbose=True):
 
     N, NO = cfg.simulation.N_horizon, cfg.obstacles.N_OBS_MAX
     kind, k_safe = cfg.obstacles.margin_kind, cfg.obstacles.safety_factor
-    nub = 8 + 3 * NO
+    scen = ocp_form == "scenario"
+    nub = 8 if scen else 8 + 3 * NO               # scenario: no separating-line controls
     hx, hy = cfg.robot.off_x, cfg.robot.off_y     # hips (kinematics)
     bx, by = body_size(cfg)       # body box of the obstacle constraints (collision check)
     w = math.sqrt(cfg.robot.g / cfg.robot.h_com)
@@ -205,8 +215,18 @@ def simulate(cfg, goal, t_max, noise, seed, solver=None, verbose=True):
 
     if solver is None:
         solver = build_solver(cfg, goal)
+    else:                 # reused solver (monte_carlo.py): no memory of the previous run (multipliers, slacks, QP)
+        solver.reset()
     lbu0, ubu0 = np.array(solver.ocp.constraints.lbu, float), np.array(solver.ocp.constraints.ubu, float)
-    nb_branch = 4 + 3 * NO
+    nb_branch = nub - 4                           # bounded controls of one branch (alpha, beta, gamma, dt, lines)
+    if scen:                                      # scenario-based MPC: offline batch of samples, S from eps / beta / M
+        from scenario_sampling import GHOST_HALFPLANE, ScenarioSampler, sample_size
+        sc = scenario_cfg(cfg)
+        S_sc = sample_size(sc["eps"], sc["beta"], sc["M"], sc["R"])
+        sampler = ScenarioSampler(N, S_sc, sc["M"], seed=sc["seed"], R=sc["R"], sigma=sc["sigma"])
+        ghost_hs = list(GHOST_HALFPLANE) * sc["M"]
+        if verbose:
+            print(f"scenario: eps {sc['eps']}, beta {sc['beta']}, M {sc['M']}, R {sc['R']}, sigma {sc['sigma']} -> S = {S_sc} samples per node and time")
     ny, nyn = solver.ocp.cost.yref.size, solver.ocp.cost.yref_e.size
 
     # robot state: c(2) theta c_dot(2) theta_dot p0(2) p1(2) t
@@ -230,6 +250,9 @@ def simulate(cfg, goal, t_max, noise, seed, solver=None, verbose=True):
         if dist_goal < cfg.simulation.goal_tolerance:
             reached = True
             break
+        # TIMING of the whole MPC iteration: parameters, sampling + half-planes (scenario), warm start, solve, read
+        tic = time.perf_counter()
+        t_sampling = 0.0
         slots = [o.params() for o in obstacles] + [GHOST] * (NO - len(obstacles))
 
         # parameters, bounds and references (as mpcThreadLoop)
@@ -240,12 +263,15 @@ def simulate(cfg, goal, t_max, noise, seed, solver=None, verbose=True):
         x0 = np.concatenate([x] * nb)
         solver.set(0, "lbx", x0)
         solver.set(0, "ubx", x0)
+        p_nodes = []
         for kk in range(N + 1):
             pp = pairs[(1 - stance + kk) % 2]
             p = [*hip[pp[0]], *hip[pp[1]]]
             for s in slots:
                 p += s
-            solver.set(kk, "p", np.array(p + [1.0 - w_path, th_path]))
+            p_nodes.append(p + [1.0 - w_path, th_path])
+            # scenario: half-planes of the node set in the warm start loop (they need the times of the nodes)
+            solver.set(kk, "p", np.array(p_nodes[kk] + (ghost_hs * NO if scen else [])))
         lbu, ubu = lbu0.copy(), ubu0.copy()
         for b in range(nb):
             lbu[3 + nb_branch * b] = ubu[3 + nb_branch * b] = max(t_left, 1e-3)
@@ -263,6 +289,7 @@ def simulate(cfg, goal, t_max, noise, seed, solver=None, verbose=True):
         shift = 1 if new_step else 0
         new_step = False
         t_node = [0.0] * nb
+        sc_frame = dict(H=[], kept=[], xhat=[], cloud=None) if scen else None
         for kk in range(N):
             xp, up = x_prev[min(kk + shift, N)], u_prev[min(kk + shift, N - 1)]
             ug, xg = np.zeros(nb * nub), xp.copy()
@@ -274,7 +301,28 @@ def simulate(cfg, goal, t_max, noise, seed, solver=None, verbose=True):
                 hips = [c + np.array([ct * hip[f][0] - st * hip[f][1], st * hip[f][0] + ct * hip[f][1]]) for f in pp]
                 ug[iu:iu + 2], ug[iu + 2:iu + 4], ug[iu + 4] = hips[0], hips[1], 0.5
                 ug[iu + 7] = max(t_left, 1e-3) if kk == 0 else up[iu + 7]
-                for i, s in enumerate(slots):
+                if scen:
+                    # samples of step kk at its start and end, linearized at the CoM of the previous plan at the
+                    # end of the step (de Groot eq. 7a), the M closest -> parameters of node kk
+                    t_s, t_e = t_node[br], t_node[br] + ug[iu + 7]
+                    x_hat = x_prev[min(kk + 1 + shift, N)][0:2]
+                    hs, Hk, Kk = [], [], []
+                    for o in obstacles:
+                        tic_s = time.perf_counter()
+                        smp = sampler.node_samples(kk, o.p, o.v, t_s, t_e, o.amax, o.vmax)
+                        H, kept = sampler.halfplanes(smp, x_hat, k_safe * o.r_ocp)
+                        t_sampling += time.perf_counter() - tic_s
+                        hs += H.ravel().tolist()
+                        Hk.append(H)
+                        Kk.append(kept)
+                        if kk == N - 1 and sc_frame["cloud"] is None:
+                            sc_frame["cloud"] = smp[::max(1, len(smp) // 200)].copy()
+                    hs += ghost_hs * (NO - len(obstacles))
+                    solver.set(kk, "p", np.array(p_nodes[kk] + hs))
+                    sc_frame["H"].append(Hk)
+                    sc_frame["kept"].append(Kk)
+                    sc_frame["xhat"].append(x_hat.copy())
+                for i, s in enumerate(slots if not scen else []):
                     y0, v0 = np.array(s[0:2]), np.array(s[5:7])
                     tt = t_node[br]
                     tgt = y0 + v0 * tt if PESS[br] == 1 else y0
@@ -313,15 +361,18 @@ def simulate(cfg, goal, t_max, noise, seed, solver=None, verbose=True):
             last_ok = False
             x_prev = [np.concatenate([x] * nb) for _ in range(N + 1)]
             u_prev = [u_init.copy() for _ in range(N)]
+        ms_total = (time.perf_counter() - tic) * 1e3
 
         frames.append(dict(
             t=t, robot=x[0:3].copy(), status=status, ms=solver.get_stats("time_tot") * 1e3,
+            ms_total=ms_total, ms_sampling=t_sampling * 1e3,
             obs=[(o.p.copy(), o.v.copy()) for o in obstacles],
             # pessimistic set of node k: whole step k, [t0 + x[10], t0 + x[10] + dt] (lipm_model.py)
             opti=np.array([xx[11 * i_op: 11 * i_op + 3] for xx in x_prev]) if i_op is not None else np.zeros((0, 3)),
             pess=np.array([xx[11 * i_pe: 11 * i_pe + 3] for xx in x_prev]) if i_pe is not None else np.zeros((0, 3)),
             t_start=[x_prev[kk][11 * i_pe + 10] for kk in range(N)] if i_pe is not None else [],
-            t_set=[x_prev[kk][11 * i_pe + 10] + u_prev[kk][nub * i_pe + 7] for kk in range(N)] if i_pe is not None else []))
+            t_set=[x_prev[kk][11 * i_pe + 10] + u_prev[kk][nub * i_pe + 7] for kk in range(N)] if i_pe is not None else [],
+            scenario=sc_frame))
 
         # apply DT_SUB of the step: LIPM of the OCP with the CoP of u0, obstacles move
         h = min(DT_SUB, t_left)
@@ -361,7 +412,8 @@ def simulate(cfg, goal, t_max, noise, seed, solver=None, verbose=True):
     if verbose:
         print(f"\n{form}, k = {k_safe}: {'GOAL in %.1f s' % t if reached else 'goal NOT reached (%.0f s)' % t_max}, "
               f"min clearance {min_clear:+.3f} m{'  COLLISION' if min_clear < 0 else ''}, failed solves {fails}, "
-              f"mean solve {solve_ms.mean() if solve_ms.size else float('nan'):.1f} ms")
+              f"mean solve {solve_ms.mean() if solve_ms.size else float('nan'):.1f} ms, "
+              f"whole MPC iteration {np.mean([f['ms_total'] for f in frames]) if frames else float('nan'):.1f} ms")
     result = dict(formulation=form, reached=reached, time=t if reached else float("nan"), sim_time=t,
                   min_clear=float(min_clear), collided=bool(min_clear < 0), fails=fails,
                   solve_n=int(solve_ms.size),
@@ -369,6 +421,12 @@ def simulate(cfg, goal, t_max, noise, seed, solver=None, verbose=True):
                   solve_std_ms=float(solve_ms.std()) if solve_ms.size else float("nan"),
                   solve_p95_ms=float(np.percentile(solve_ms, 95)) if solve_ms.size else float("nan"),
                   solve_max_ms=float(solve_ms.max()) if solve_ms.size else float("nan"),
+                  # whole MPC iteration (Python + acados) and sampling + half-planes of the scenario MPC
+                  **{f"{name}_{st}_ms": (float(fn(arr)) if arr.size else float("nan"))
+                     for name, arr in (("total", np.array([f["ms_total"] for f in frames])),
+                                       ("sampling", np.array([f["ms_sampling"] for f in frames])))
+                     for st, fn in (("mean", np.mean), ("std", np.std), ("p95", lambda a: np.percentile(a, 95)),
+                                    ("max", np.max))},
                   final_goal_dist=float(np.linalg.norm(goal - x[0:2])), final_pose=[float(v) for v in x[0:3]])
     return frames, obstacles, result
 
@@ -412,6 +470,28 @@ def animate(cfg, goal, frames, obstacles, speed, save):
                         label="predicted obstacle y0 + v0 t" if i == 0 else None)
         otrail, = ax.plot([], [], color="#d23c32", lw=0.8, alpha=0.5)
         obs_art.append((disc, opt_disc, sets, pred, otrail))
+    # scenario-based MPC: samples of the obstacle, the M kept per node, their half-planes, linearization points
+    sc0 = frames[0].get("scenario")
+    sc_art = None
+    if sc0 is not None and sc0["H"]:
+        n_sc = len(sc0["H"])
+        n_lines = sum(len(H) for H in sc0["H"][0])
+        col = [plt.cm.autumn(kk / max(n_sc - 1, 1)) for kk in range(n_sc)]
+        cloud, = ax.plot([], [], ".", color="0.55", ms=2, alpha=0.6, label="obstacle samples (last node)")
+        kept = [ax.plot([], [], "o", color=col[kk], ms=3, zorder=6,
+                        label="kept scenarios, node 1 (red) ... N (yellow)" if kk == 0 else None)[0] for kk in range(n_sc)]
+        lines = [[ax.plot([], [], color=col[kk], lw=0.8, alpha=0.7,
+                          label="scenario half-planes (fixed lines)" if kk == 0 and j == 0 else None)[0]
+                  for j in range(n_lines)] for kk in range(n_sc)]
+        xh, = ax.plot([], [], "x", color="k", ms=5, label="linearization points (previous plan)")
+        sc_art = (cloud, kept, lines, xh)
+        opti.set_label("plan (scenario)")
+    # legend only for what is drawn: no pessimistic branch (naive, scenario), no pessimistic sets
+    if not len(frames[0]["pess"]):
+        pess.set_label("_nolegend_")
+    if not len(frames[0]["t_set"]):
+        for _, _, _, pred, _ in obs_art:
+            pred.set_label("_nolegend_")
     ax.legend(loc="upper left", fontsize=8, framealpha=0.85)
     title = ax.set_title("")
 
@@ -436,6 +516,22 @@ def animate(cfg, goal, frames, obstacles, speed, save):
             pred.set_data([p[0] + v[0] * ts for ts in f["t_set"]], [p[1] + v[1] * ts for ts in f["t_set"]])
             otrail.set_data([g["obs"][obstacles.index(o)][0][0] for g in frames[:i + 1]],
                             [g["obs"][obstacles.index(o)][0][1] for g in frames[:i + 1]])
+        if sc_art is not None and f.get("scenario"):
+            cloud, kept, lines, xh = sc_art
+            scf = f["scenario"]
+            if scf["cloud"] is not None:
+                cloud.set_data(scf["cloud"][:, 0], scf["cloud"][:, 1])
+            X = np.array(scf["xhat"])
+            xh.set_data(X[:, 0], X[:, 1])
+            for kk, (Hk, Kk) in enumerate(zip(scf["H"], scf["kept"])):
+                K = np.vstack(Kk) if Kk else np.zeros((0, 2))
+                kept[kk].set_data(K[:, 0], K[:, 1])
+                H = np.vstack(Hk) if Hk else np.zeros((0, 3))
+                for ln, (ax_, ay_, bb) in zip(lines[kk], H):
+                    a_ = np.array([ax_, ay_])
+                    q0 = X[kk] + (bb - a_ @ X[kk]) * a_          # point of the line closest to x_hat
+                    d_ = np.array([-ay_, ax_]) * 0.45
+                    ln.set_data([q0[0] - d_[0], q0[0] + d_[0]], [q0[1] - d_[1], q0[1] + d_[1]])
         title.set_text(f"{formulation(cfg)}, k = {k}   t = {f['t']:5.2f} s   clearance {cl:+.2f} m   "
                        f"solver status {f['status']}   {f['ms']:.0f} ms")
         title.set_color("#c62828" if cl < 0 else "k")

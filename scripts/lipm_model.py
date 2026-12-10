@@ -54,11 +54,17 @@ def create_lipm_ocp(
     # opti_pessi: optimistic + pessimistic
     # naive: optimistic only
     # robust: pessimistic only
+    # scenario: one branch, obstacles = half-planes of sampled scenarios (parameters, scenario_sampling.py)
     BRANCHES = {"opti_pessi":   (("op", False), ("pe", True)),
                 "naive":        (("op", False),),
-                "robust":       (("pe", True),)}
+                "robust":       (("pe", True),),
+                "scenario":     (("sc", False),)}
     branches = BRANCHES[formulation]
     nb = len(branches)
+    scen = formulation == "scenario"
+    # scenario: M half-planes (A_x, A_y, b) per obstacle per node, no separating-line controls
+    sc_cfg = getattr(cfg.obstacles, "scenario", None)
+    M_SC = int(sc_cfg["M"] if isinstance(sc_cfg, dict) else sc_cfg.M) if scen else 0
     if x_init is None:
         x_init = np.zeros(11 * nb)
 
@@ -118,6 +124,12 @@ def create_lipm_ocp(
     lh_obs_single = [0.5] + [-1e6] * 10 + [0.0]
     uh_obs_single = [1.0] + [0.0] * 10 + [1e6]
 
+    if scen:
+        # per half-plane: 4 corners end of step, 2 feet, 4 corners middle of the step: A^T q - b <= 0
+        N_OBS_EQ = 10 * M_SC
+        lh_obs_single = [-1e6] * N_OBS_EQ
+        uh_obs_single = [0.0] * N_OBS_EQ
+
     lh_obs = lh_obs_single * cfg.obstacles.N_OBS_MAX
     uh_obs = uh_obs_single * cfg.obstacles.N_OBS_MAX
 
@@ -145,8 +157,8 @@ def create_lipm_ocp(
     bnd_u_max_single_obs = [1.0, 1.0, 100.0]
     
     # [alpha, beta, gamma, dt_var, (ax, ay, b)*3]
-    bnd_u_min = bnd_u_min_robot + (bnd_u_min_single_obs * cfg.obstacles.N_OBS_MAX)
-    bnd_u_max = bnd_u_max_robot + (bnd_u_max_single_obs * cfg.obstacles.N_OBS_MAX)
+    bnd_u_min = bnd_u_min_robot + (bnd_u_min_single_obs * cfg.obstacles.N_OBS_MAX if not scen else [])
+    bnd_u_max = bnd_u_max_robot + (bnd_u_max_single_obs * cfg.obstacles.N_OBS_MAX if not scen else [])
 
     w = np.sqrt(cfg.robot.g / cfg.robot.h_com) # Frequency constant
 
@@ -156,12 +168,13 @@ def create_lipm_ocp(
     xs = [cs.SX.sym(f'x_{n}', 11) for n, _ in branches] # cx, cy, theta, cdotx, cdoty, thetadot, p0x, p0y, p1x, p1y, time
     x = cs.vertcat(*xs)
 
-    n_u = 8 + (3 * cfg.obstacles.N_OBS_MAX)
+    n_u = 8 + (3 * cfg.obstacles.N_OBS_MAX if not scen else 0)
     us = [cs.SX.sym(f'u_{n}', n_u) for n, _ in branches] # p0next_x, p0next_y, p1next_x, p1next_y, alpha, beta, gamma, dt, ax, ay, b
     u = cs.vertcat(*us)
 
     # 4 hips_off, (x, y, r, v_max, a_max, vx, vy, e_v, t0) for each obs, (s_align, theta_goal) for the heading
-    n_p = 4 + (9 * cfg.obstacles.N_OBS_MAX) + 2
+    # scenario: + (A_x, A_y, b) * M for each obs, after the heading
+    n_p = 4 + (9 * cfg.obstacles.N_OBS_MAX) + 2 + 3 * M_SC * cfg.obstacles.N_OBS_MAX
     p_sym = cs.SX.sym('p', n_p) # hip0_x, hip0_y, hip1_x, hip1_y, obs_x, obs_y, r_obs, y_dot_max, ..., s_align, theta_goal
 
     hip_offset0, hip_offset1 = p_sym[0:2], p_sym[2:4]
@@ -289,7 +302,6 @@ def create_lipm_ocp(
 
         p0, p1 = x_curr[6:8], x_curr[8:10]
         p0_next, p1_next = u_curr[0:2], u_curr[2:4]
-        a, b = u_curr[8:10], u_curr[10]
 
         R_th = cs.vertcat(cs.horzcat(cs.cos(theta_next), -cs.sin(theta_next)), cs.horzcat(cs.sin(theta_next), cs.cos(theta_next)))
         # Hip position of next step correspondent to next foot
@@ -324,6 +336,25 @@ def create_lipm_ocp(
         c_mid = ch_mid * x_curr[0:2] + (sh_mid / w) * c_dot + (1 - ch_mid) * cop
         theta_mid = theta + x_curr[5] * dt_step / 2
         R_mid = cs.vertcat(cs.horzcat(cs.cos(theta_mid), -cs.sin(theta_mid)), cs.horzcat(cs.sin(theta_mid), cs.cos(theta_mid)))
+
+        v_loc_x = c_dot[0] * cs.cos(theta) + c_dot[1] * cs.sin(theta)
+        v_loc_y = -c_dot[0] * cs.sin(theta) + c_dot[1] * cs.cos(theta)
+
+        # Scenario half-planes (fixed lines, parameters): corners and feet on the safe side of every kept sample
+        if scen:
+            idx_sc = idx_head + 2
+            for i in range(cfg.obstacles.N_OBS_MAX):
+                for j in range(M_SC):
+                    k0 = idx_sc + 3 * (i * M_SC + j)
+                    A_sc, b_sc = p_sym_local[k0:k0 + 2], p_sym_local[k0 + 2]
+                    for loc in corners:
+                        eq_obs_all.append(cs.dot(A_sc, c_next + R_th @ loc) - b_sc)
+                    eq_obs_all.append(cs.dot(A_sc, p0_next) - b_sc)
+                    eq_obs_all.append(cs.dot(A_sc, p1_next) - b_sc)
+                    for loc in corners:
+                        eq_obs_all.append(cs.dot(A_sc, c_mid + R_mid @ loc) - b_sc)
+            return cs.vertcat(h_dist0_curr, h_dist1_curr, h_dist0_next, h_dist1_next, fric0, fric1, *eq_obs_all,
+                              v_loc_x, v_loc_y)
 
         # Separating plane Constraints
         for i in range(cfg.obstacles.N_OBS_MAX):
@@ -371,9 +402,6 @@ def create_lipm_ocp(
             # 4) Obstacle in positive semiplane
             eq_obs_all.append(cs.dot(a, y0_obs) + b - safety_factor * margin_obs)
 
-            v_loc_x = c_dot[0] * cs.cos(theta) + c_dot[1] * cs.sin(theta)
-            v_loc_y = -c_dot[0] * cs.sin(theta) + c_dot[1] * cs.cos(theta)
-
         
         return cs.vertcat(h_dist0_curr, h_dist1_curr, h_dist0_next, h_dist1_next, fric0, fric1, *eq_obs_all, v_loc_x, v_loc_y)
 
@@ -420,6 +448,11 @@ def create_lipm_ocp(
     CORNERS = (1, 2, 3, 4, 7, 8, 9, 10)
     corner_penalty = float(getattr(cfg.obstacles, "corner_penalty", 1e3))     # 1e3 = as before
     soft_obs_offsets = [5, 6] if hard_corners else SOFT_ALL
+    if scen:
+        # every scenario equation soft: corners corner_penalty, feet as before (offsets 4, 5 of each half-plane)
+        SOFT_ALL = list(range(N_OBS_EQ))
+        CORNERS = tuple(j for j in SOFT_ALL if j % 10 not in (4, 5))
+        soft_obs_offsets = SOFT_ALL
     n_h_branc = 8 + (N_OBS_EQ * cfg.obstacles.N_OBS_MAX) # Total constraint number for each branch
 
     def soft_layout(obs_offsets):
@@ -427,7 +460,7 @@ def create_lipm_ocp(
         # 1) Hip-foot distance
         idx = [0, 1, 2, 3]
         # 2) Obstacles: first 6 values are lh_robot, each obs adds N_OBS_EQ eqns
-        #    eq_norm_a (base_idx) and eq_obs (base_idx+11) always HARD
+        #    eq_norm_a (base_idx) and eq_obs (base_idx+11) always HARD (scenario: offsets 0..10M-1, all soft)
         for i in range(cfg.obstacles.N_OBS_MAX):
             base_idx = 6 + (N_OBS_EQ * i)
             idx.extend([base_idx + j for j in obs_offsets])
