@@ -9,7 +9,7 @@ robot:
   body_half_width: 0.16        # m, half width of the body box (max of trunk 0.075 and hips 0.134)
   mu: 0.8                       #
   max_ext_sq: 0.0625              # 0.25 * 0.25
-  x_init: [-0.8, -0.5]          # m
+  x_init: [1.7793, -2.784]          # m
   theta_init: 0.0               # rad
   leg_length: 0.25              # m, thigh and calf
   foot_radius: 0.0265           # m, same as URDF
@@ -67,7 +67,7 @@ heading:
 # Radius and speed bound per class of legged_controllers/msg/Obstacle (same values of task.info obstacleTypes):
 # the topic carries only class and position
 obstacle_types:
-  human: {radius: 0.2, y_dot_max: 1.0, a_max: 1.0}
+  human: {radius: 0.2, y_dot_max: 1.0, a_max: 2.0}
   car: {radius: 2.4, y_dot_max: 2.0, a_max: 3.0}
 
 
@@ -77,6 +77,7 @@ obstacles:
   # Formulation of sim_animate.py only (model_gen.py and the C++ controller use margin_kind, opti-pessi only):
   #   support | leonardelli  opti-pessi, 2 branches (margin_kind = this value)
   #   robust                 pessimistic branch only, disc r + v_max t
+  #   robust_support
   #   naive                  optimistic branch only, obstacle still at its position, radius r
   #   scenario               one branch, half-planes of sampled obstacle positions (scenario-based MPC, de Groot 2021)
   formulation: "support"
@@ -86,6 +87,10 @@ obstacles:
   safety_factor: 1.0            # multiplies r + margin in both branches (as the old r_dynamic * 1.8): regenerate after a change
   hard_corners: false            # robot corners (end and middle of each step) vs separating line: true HARD, false soft (as before)
   corner_penalty: 1.0e+5         # linear slack weight of the robot corners (quadratic 10x); 1e3 = old value: regenerate after a change
+  # New Solve every K MPC iterations with optimistic branch initialized on the pessimistic plan,
+  # the cheaper of the two is kept. only_if_disagree: reset the solver only when the separating lines
+  # of the two branches point to opposite sides
+  homotopy_restart: {K: 1, only_if_disagree: true}
   pos_uncertainty: 0.00          # m, e_y added to radius: tracking error of the robot (Gazebo: ~2 cm mean, 5-7 cm in fast manoeuvres)
   vel_uncertainty: 0.0          # m/s, e_v whem velocity is known
   obs_pos_init: [0.1, 1.0]      # m
@@ -99,18 +104,19 @@ obstacles:
   instances:
     # SCENARIOS: keep one uncommented
     # A crossing
-    # - {type: "dynamic", class: "human", pos: [2.0, 1.2], pos_end: [2.0, -1.0], r_obs: 0.2, speed: 1.0, y_dot_max: 1.0, a_max: 1.0}
+    # - {type: "dynamic", class: "human", pos: [2.0, 1.2], pos_end: [2.0, -1.0], r_obs: 0.2, speed: 1.0, y_dot_max: 1.0, a_max: 3.0}
     # B lane
     # - {type: "dynamic", class: "human", pos: [5.0, 0.7], pos_end: [-4.0, 0.7], r_obs: 0.2, speed: 0.8, y_dot_max: 1.0, a_max: 1.0}
     # C chase (goal 6, 0)
     # - {type: "dynamic", class: "human", pos: [1.2, 0.0], pos_end: [10.0, 0.0], r_obs: 0.2, speed: 0.7, y_dot_max: 1.0, a_max: 1.0}
     # D circle
-    # - {type: "circular", class: "human", pos: [2.0, 0.9], center: [2.0, 0.0], r_obs: 0.2, speed: 0.7, clockwise: false, y_dot_max: 1.0, a_max: 1.0}
+    # - {type: "circular", class: "human", pos: [4.0, 0.9], center: [4.0, 0.0], r_obs: 0.2, speed: 0.7, clockwise: false, y_dot_max: 1.0, a_max: 1.0}
     # E head-on
     # - {type: "dynamic", class: "human", pos: [5.0, 0.1], pos_end: [-4.0, 0.1], r_obs: 0.2, speed: 0.8, y_dot_max: 1.0, a_max: 1.0}
+    - {type: "circular", class: "human", pos: [0.0514, -1.039], center: [1.0, 0.2], r_obs: 0.2, speed: 0.71299, clockwise: false, y_dot_max: 1.0, a_max: 1.0}
 
     # - {type: "static", pos: [0.1, 0.7], r_obs: 0.2, y_dot_max: 1.0, a_max: 1.0}
-    - {type: "dynamic", class: "human", pos: [0.1, 0.5], pos_end: [0.1, -0.7], r_obs: 0.2, speed: 1.0, y_dot_max: 1.0, a_max: 1.0}                
+    # - {type: "dynamic", class: "human", pos: [0.1, 0.5], pos_end: [0.1, -0.7], r_obs: 0.2, speed: 1.0, y_dot_max: 1.0, a_max: 1.0}                
     # - {type: "circular", class: "human", pos: [0.0, 0.7], center: [1.0, 0.2], r_obs: 0.2, speed: 0.8, clockwise: false, y_dot_max: 1.0, a_max: 1.0}
     # - {type: "adversarial", pos: [0.1, 0.5], r_obs: 0.2, speed: 0.5, y_dot_max: 1.0, a_max: 1.0}
 

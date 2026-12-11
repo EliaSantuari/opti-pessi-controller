@@ -26,7 +26,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 DT_SUB = 0.03      # s between two solves
 H_SIM = 0.01       # s, integration step of robot and obstacles (and collision check)
-FORMULATIONS = ("support", "leonardelli", "robust", "naive", "scenario")     # obstacles.formulation of config.yaml
+FORMULATIONS = ("support", "leonardelli", "robust", "robust_support", "naive", "scenario")     # obstacles.formulation of config.yaml
 
 class Cfg:
     def __init__(self, d):
@@ -158,8 +158,9 @@ def ocp_setup(cfg):
     form = formulation(cfg)
     if form in ("support", "leonardelli"):
         ocp_form, cfg.obstacles.margin_kind = "opti_pessi", form
-    elif form == "robust":
-        ocp_form, cfg.obstacles.margin_kind = "robust", "leonardelli"
+    elif form in ("robust", "robust_support"):          # pessimistic branch only
+        ocp_form = "robust"
+        cfg.obstacles.margin_kind = "support" if form == "robust_support" else "leonardelli"
     else:
         ocp_form = form                     # naive | scenario
     return ocp_form, {"opti_pessi": [False, True], "robust": [True], "naive": [False], "scenario": [False]}[ocp_form]
@@ -244,6 +245,13 @@ def simulate(cfg, goal, t_max, noise, seed, solver=None, verbose=True):
     t_left, new_step, u0, t = step_T, False, u_init.copy(), 0.0
     u0[4] = 0.5
     frames, min_clear, reached, fails = [], 1e9, False, 0
+
+
+    hr = getattr(cfg.obstacles, "homotopy_restart", None)
+    hr_K = int(getattr(hr, "K", 0)) if hr is not None else 0
+    hr_dis = bool(getattr(hr, "only_if_disagree", True)) if hr is not None else True
+    n_iter, n_restart, n_switch = 0, 0, 0
+
 
     while t < t_max:
         dist_goal = np.linalg.norm(goal - x[0:2])
@@ -350,10 +358,30 @@ def simulate(cfg, goal, t_max, noise, seed, solver=None, verbose=True):
             solver.set(kk, "u", ug)
         solver.set(N, "x", xg)
 
+        
         status = solver.solve()
         if status in (0, 2):
             x_prev = [solver.get(kk, "x") for kk in range(N + 1)]
             u_prev = [solver.get(kk, "u") for kk in range(N)]
+            # HOMOTOPY RESTART: second solve with the optimistic branch started on the pessimistic plan
+            # (e.g. optimistic in front of the obstacle, pessimistic behind), the cheaper solution is kept
+            disagree = any(np.dot(u_prev[kk][8 + 3 * i: 10 + 3 * i], u_prev[kk][nub + 8 + 3 * i: nub + 10 + 3 * i]) < 0.0
+                           for kk in range(1, N) for i in range(len(obstacles)))
+            if hr_K > 0 and nb == 2 and obstacles and n_iter % hr_K == 0 and (disagree or not hr_dis):
+                J_a = solver.get_cost()
+                solver.reset()                          # no memory of the first solve (multipliers, QP)
+                for kk in range(N + 1):
+                    xpe = x_prev[kk][11:22]
+                    solver.set(kk, "x", np.concatenate([xpe, xpe]))
+                    if kk < N:
+                        upe = u_prev[kk][nub:2 * nub]
+                        solver.set(kk, "u", np.concatenate([upe, upe]))
+                status_b = solver.solve()
+                n_restart += 1
+                if status_b in (0, 2) and solver.get_cost() < J_a:
+                    x_prev = [solver.get(kk, "x") for kk in range(N + 1)]
+                    u_prev = [solver.get(kk, "u") for kk in range(N)]
+                    n_switch += 1
             u0 = u_prev[0].copy()
             last_ok = True
         else:                    # as the controller: keep the last good plan, restart the warm start
@@ -397,6 +425,7 @@ def simulate(cfg, goal, t_max, noise, seed, solver=None, verbose=True):
         x[2] = th + thd * h
         x[5] = float(np.clip(thd + h / cfg.robot.Iz * tau_z, -1.5, 1.5))
         t += h
+        n_iter += 1
         t_left -= h
         if t_left <= 1e-9:       # touchdown: swing feet on the footholds of the last solve
             x[6:10] = u0[0:4]
@@ -408,12 +437,14 @@ def simulate(cfg, goal, t_max, noise, seed, solver=None, verbose=True):
                 x[0:2] += rng.normal(0.0, noise, 2)
                 x[3:5] += rng.normal(0.0, 2 * noise, 2)
 
+
     solve_ms = np.array([f["ms"] for f in frames])
     if verbose:
         print(f"\n{form}, k = {k_safe}: {'GOAL in %.1f s' % t if reached else 'goal NOT reached (%.0f s)' % t_max}, "
               f"min clearance {min_clear:+.3f} m{'  COLLISION' if min_clear < 0 else ''}, failed solves {fails}, "
               f"mean solve {solve_ms.mean() if solve_ms.size else float('nan'):.1f} ms, "
-              f"whole MPC iteration {np.mean([f['ms_total'] for f in frames]) if frames else float('nan'):.1f} ms")
+              f"whole MPC iteration {np.mean([f['ms_total'] for f in frames]) if frames else float('nan'):.1f} ms, "
+              f"restarts {n_restart}, switches {n_switch}")
     result = dict(formulation=form, reached=reached, time=t if reached else float("nan"), sim_time=t,
                   min_clear=float(min_clear), collided=bool(min_clear < 0), fails=fails,
                   solve_n=int(solve_ms.size),
@@ -421,6 +452,7 @@ def simulate(cfg, goal, t_max, noise, seed, solver=None, verbose=True):
                   solve_std_ms=float(solve_ms.std()) if solve_ms.size else float("nan"),
                   solve_p95_ms=float(np.percentile(solve_ms, 95)) if solve_ms.size else float("nan"),
                   solve_max_ms=float(solve_ms.max()) if solve_ms.size else float("nan"),
+                  restarts=n_restart, switches=n_switch,
                   # whole MPC iteration (Python + acados) and sampling + half-planes of the scenario MPC
                   **{f"{name}_{st}_ms": (float(fn(arr)) if arr.size else float("nan"))
                      for name, arr in (("total", np.array([f["ms_total"] for f in frames])),
