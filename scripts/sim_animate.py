@@ -57,8 +57,33 @@ class Obstacle:
             d = self.p - self.c
             self.R, self.a0 = np.linalg.norm(d), math.atan2(d[1], d[0])
             self.w = (-1 if inst.get("clockwise", False) else 1) * self.speed / self.R
+        elif self.kind == "random":
+            # aggressive random walk: acceleration of modulus a_max in a random direction, a new one every turn_time s;
+            # with probability p_reverse it is opposite to the velocity (U-turn). Speed saturated at min(speed, y_dot_max)
+            self.rng = np.random.default_rng(inst.get("seed", 0))
+            self.box = np.array(inst.get("box", [-2.0, 4.0, -3.0, 3.0]), float)     # xmin xmax ymin ymax
+            self.turn = inst.get("turn_time", [0.5, 2.0])                        # s, [min, max] between changes
+            self.p_rev = inst.get("p_reverse", 0.4)
+            self.speed_min = inst.get("speed_min", 0.3 * self.speed)
+            self.v = self._random_velocity()          # already walking at t = 0
+            self.acc = self._new_acc()
+            self.t_next = self.rng.uniform(*self.turn)
         elif self.kind not in ("static", "adversarial"):
             raise SystemExit(f"obstacle type {self.kind} not supported here")
+
+    def _random_velocity(self):
+        """Random direction, speed in [speed_min, speed] (at most y_dot_max)."""
+        ang = self.rng.uniform(0.0, 2 * math.pi)
+        sp = self.rng.uniform(self.speed_min, min(self.speed, self.vmax))
+        return sp * np.array([math.cos(ang), math.sin(ang)])
+
+    def _new_acc(self):
+        """a_max opposite to the velocity (U-turn, probability p_reverse) or in a random direction."""
+        sp = np.linalg.norm(self.v)
+        if sp > 1e-3 and self.rng.uniform() < self.p_rev:
+            return -self.amax * self.v / sp
+        ang = self.rng.uniform(0.0, 2 * math.pi)
+        return self.amax * np.array([math.cos(ang), math.sin(ang)])
 
     def update(self, dt, robot_xy):
         self.t += dt
@@ -81,6 +106,19 @@ class Obstacle:
             a = self.a0 + self.w * self.t
             self.p = self.c + self.R * np.array([math.cos(a), math.sin(a)])
             self.v = self.w * self.R * np.array([-math.sin(a), math.cos(a)])
+        elif self.kind == "random":
+            if self.t >= self.t_next:                 # new acceleration: random direction or U-turn
+                self.acc = self._new_acc()
+                self.t_next = self.t + self.rng.uniform(*self.turn)
+            lo, hi = self.box[[0, 2]], self.box[[1, 3]]
+            if np.any(self.p < lo + self.r) or np.any(self.p > hi - self.r):     # leaving the box: a_max to its centre
+                d = 0.5 * (lo + hi) - self.p
+                self.acc = self.amax * d / np.linalg.norm(d)
+            self.v = self.v + self.acc * dt           # |a| = a_max, |v| <= y_dot_max: inside the model of the OCP
+            sp, cap = np.linalg.norm(self.v), min(self.speed, self.vmax)
+            if sp > cap:
+                self.v *= cap / sp
+            self.p = self.p + self.v * dt
         elif self.kind == "adversarial":              # towards the robot at speed, |dv| <= a_max dt
             d = robot_xy - self.p
             n = np.linalg.norm(d)
