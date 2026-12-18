@@ -2,13 +2,15 @@
 """Closed-loop simulation of config.yaml (no Gazebo) + animation of robot, obstacles and opti/pessi plans.
 
 Everything comes from config/config.yaml: obstacles.formulation (support | leonardelli | robust | naive), safety_factor, pos/vel_uncertainty, obstacles.instances
-(static, dynamic, circular, adversarial), robot.x_init / theta_init, horizon and limits. Change it and run again.
+(static, dynamic, circular, adversarial, random, linear, ambush), robot.x_init / theta_init, horizon and limits. Change it and run again.
 The robot follows the LIPM of the OCP (the plan of the last solve), the MPC solves again every DT_SUB s.
 
   cd ~/colcon_ws/src/legged_control/acados_legged_controller/scripts
   LD_LIBRARY_PATH=$HOME/acados/lib PYTHONPATH= ~/opti_pessi_acados/acados_env/bin/python sim_animate.py --goal 1.0 0.2
   ... sim_animate.py --goal 1.0 0.2 --save run.gif      (also writes a GIF)
   ... sim_animate.py --monitor monitor.png              (cost, slacks and branches over time; 'show' = window)
+  ... sim_animate.py --bench crossing 4 12            (run 12 of the benchmark, scenario crossing, 4 obstacles)
+  ... sim_animate.py --bench arena 2 0 --formulation support_switch
 
 The OCP is generated in /tmp/sim_animate_ocp (c_generated_code is not touched).
 """
@@ -27,7 +29,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 DT_SUB = 0.03      # s between two solves
 H_SIM = 0.01       # s, integration step of robot and obstacles (and collision check)
-FORMULATIONS = ("support", "leonardelli", "robust", "robust_support", "naive", "scenario")     # obstacles.formulation of config.yaml
+FORMULATIONS = ("support", "leonardelli", "robust", "robust_support", "naive", "scenario",
+                "support_switch")     # obstacles.formulation of config.yaml (support_switch: support + homotopy restart)
 
 class Cfg:
     def __init__(self, d):
@@ -69,6 +72,15 @@ class Obstacle:
             self.v = self._random_velocity()          # already walking at t = 0
             self.acc = self._new_acc()
             self.t_next = self.rng.uniform(*self.turn)
+        elif self.kind == "linear":                   # constant velocity vel (already walking at t = 0), forever
+            self.v = np.array(inst["vel"], float)
+        elif self.kind == "ambush":
+            # walks at speed along dir; when the robot CoM is closer than d_trig it lunges at the robot for t_lunge s
+            # (desired velocity y_dot_max towards the robot, |dv| <= a_max dt), then goes on straight at speed
+            self.dir0 = np.array(inst.get("dir", [-1.0, 0.0]), float)
+            self.v = self.speed * self.dir0
+            self.d_trig, self.t_lunge = inst.get("d_trig", 1.5), inst.get("t_lunge", 1.5)
+            self.t_trig = None
         elif self.kind not in ("static", "adversarial"):
             raise SystemExit(f"obstacle type {self.kind} not supported here")
 
@@ -119,6 +131,23 @@ class Obstacle:
             sp, cap = np.linalg.norm(self.v), min(self.speed, self.vmax)
             if sp > cap:
                 self.v *= cap / sp
+            self.p = self.p + self.v * dt
+        elif self.kind == "linear":
+            self.p = self.p + self.v * dt
+        elif self.kind == "ambush":
+            d = robot_xy - self.p
+            n = np.linalg.norm(d)
+            if self.t_trig is None and n < self.d_trig:
+                self.t_trig = self.t
+            if self.t_trig is not None and self.t - self.t_trig < self.t_lunge:
+                vd = self.vmax * d / max(n, 1e-6)
+            else:
+                nv = np.linalg.norm(self.v)
+                vd = self.speed * (self.v / nv if nv > 1e-6 else self.dir0)
+            dv = vd - self.v
+            if np.linalg.norm(dv) > self.amax * dt:
+                dv *= self.amax * dt / np.linalg.norm(dv)
+            self.v = self.v + dv
             self.p = self.p + self.v * dt
         elif self.kind == "adversarial":              # towards the robot at speed, |dv| <= a_max dt
             d = robot_xy - self.p
@@ -195,8 +224,8 @@ def ocp_setup(cfg):
     """OCP of obstacles.formulation: (ocp formulation of lipm_model, pessimistic flag of each branch).
     Sets obstacles.margin_kind of cfg to the pessimistic set of the formulation."""
     form = formulation(cfg)
-    if form in ("support", "leonardelli"):
-        ocp_form, cfg.obstacles.margin_kind = "opti_pessi", form
+    if form in ("support", "leonardelli", "support_switch"):
+        ocp_form, cfg.obstacles.margin_kind = "opti_pessi", "leonardelli" if form == "leonardelli" else "support"
     elif form in ("robust", "robust_support"):          # pessimistic branch only
         ocp_form = "robust"
         cfg.obstacles.margin_kind = "support" if form == "robust_support" else "leonardelli"
@@ -289,6 +318,8 @@ def simulate(cfg, goal, t_max, noise, seed, solver=None, verbose=True):
     hr = getattr(cfg.obstacles, "homotopy_restart", None)
     hr_K = int(getattr(hr, "K", 0)) if hr is not None else 0
     hr_dis = bool(getattr(hr, "only_if_disagree", True)) if hr is not None else True
+    if form == "support_switch" and hr_K <= 0:   # support_switch: always with the restart (K of config, default 1)
+        hr_K = 1
     n_iter, n_restart, n_switch = 0, 0, 0
 
 
@@ -411,7 +442,7 @@ def simulate(cfg, goal, t_max, noise, seed, solver=None, verbose=True):
             cost_after = True
             # HOMOTOPY RESTART: second solve with the optimistic branch started on the pessimistic plan
             # (e.g. optimistic in front of the obstacle, pessimistic behind), the cheaper solution is kept
-            disagree = any(np.dot(u_prev[kk][8 + 3 * i: 10 + 3 * i], u_prev[kk][nub + 8 + 3 * i: nub + 10 + 3 * i]) < 0.0
+            disagree = nb == 2 and any(np.dot(u_prev[kk][8 + 3 * i: 10 + 3 * i], u_prev[kk][nub + 8 + 3 * i: nub + 10 + 3 * i]) < 0.0
                            for kk in range(1, N) for i in range(len(obstacles)))
             if hr_K > 0 and nb == 2 and obstacles and n_iter % hr_K == 0 and (disagree or not hr_dis):
                 J_a = solver.get_cost()
@@ -642,13 +673,30 @@ def main():
                     help="write the paths of robot and obstacles to this .json (compare_sim_paths.py)")
     ap.add_argument("--note", default=None, help="label of the run in the comparison (default: the formulation)")
     ap.add_argument("--no-anim", action="store_true", help="no animation window (e.g. only --record)")
+    ap.add_argument("--bench", nargs=3, default=None, metavar=("SCENARIO", "N_OBS", "RUN"),
+                    help="run RUN of the benchmark (benchmark_scenarios.py, seed of --bench-seed): start, goal, "
+                         "obstacles and N_OBS_MAX = N_OBS replace those of config.yaml (--goal ignored)")
+    ap.add_argument("--bench-seed", type=int, default=0)
+    ap.add_argument("--formulation", choices=FORMULATIONS, default=None,
+                    help="default: obstacles.formulation of config.yaml")
     ap.add_argument("--monitor", default=None, metavar="FILE",
                     help="plot of cost, slacks and branches over time to FILE (.png, also .pdf); 'show' = window")
     args = ap.parse_args()
 
     raw = yaml.safe_load(open(args.config))
-    cfg = Cfg(raw)
     goal = np.array(args.goal)
+    if args.formulation:
+        raw["obstacles"]["formulation"] = args.formulation
+    if args.bench:
+        from benchmark_scenarios import apply_run, sample_run
+        sc, n_obs, run = args.bench[0], int(args.bench[1]), int(args.bench[2])
+        h = raw["obstacle_types"]["human"]
+        rd = sample_run(sc, n_obs, args.bench_seed, run, h["radius"], h["y_dot_max"], h["a_max"])
+        apply_run(raw, rd, n_obs)
+        goal = np.array(rd["goal"])
+        print(f"benchmark {sc}, {n_obs} obstacles, run {run} (seed {args.bench_seed}): start {rd['start']}, "
+              f"goal {rd['goal']}")
+    cfg = Cfg(raw)
     frames, obstacles, result = simulate(cfg, goal, args.t_max, args.noise, args.seed)
     if args.record:
         record(args.record, raw, goal, frames, result, args.note)

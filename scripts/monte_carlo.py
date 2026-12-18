@@ -14,6 +14,13 @@ Goal (1.0, 0.2), at most 30 s per run. Everything else from config.yaml (weights
   ... monte_carlo.py --formulation robust --n 20            (formulation: support | leonardelli | robust | naive)
 
 Writes <out>/<formulation>_seed<seed>.csv (one row per run) and prints the summary.
+
+BENCHMARK (--scenario circular | crossing | arena | ambush, benchmark_scenarios.py): runs of the scenario with
+--n-obs obstacles, N_OBS_MAX = --n-obs, homotopy restart only for support_switch (K = 0 for the others),
+default out ~/colcon_ws/tests/benchmark/pilot/<scenario>/N<n-obs>, config.yaml copied in <out>/config_snapshot.yaml.
+Without --scenario: the circular runs above (as before, the same runs of the old campaigns).
+  ... monte_carlo.py --scenario crossing --n-obs 4 --formulation naive --n 10
+--resume: keeps the rows already in the csv and simulates only the missing runs (a stopped campaign goes on).
 Do not run two at the same time: the OCP is generated in the same folder (/tmp/sim_animate_ocp).
 """
 import argparse
@@ -30,6 +37,7 @@ import yaml
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from sim_animate import FORMULATIONS, Cfg, build_solver, simulate  # noqa: E402
+from benchmark_scenarios import SCENARIOS, apply_run, sample_run  # noqa: E402
 
 GOAL = np.array([1.0, 0.2])
 R_CIRCLE = (0.45, 2.0)        # m, radius of the circle of the obstacle
@@ -62,8 +70,15 @@ def main():
     ap.add_argument("--n", type=int, default=100, help="number of runs")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--config", default=os.path.join(HERE, "..", "config", "config.yaml"))
-    ap.add_argument("--out", default=os.path.expanduser("~/colcon_ws/tests/monte_carlo"))
+    ap.add_argument("--out", default=None, help="default ~/colcon_ws/tests/monte_carlo, benchmark: "
+                                                 "~/colcon_ws/tests/benchmark/pilot/<scenario>/N<n-obs>")
+    ap.add_argument("--scenario", choices=SCENARIOS, default=None, help="benchmark scenario (benchmark_scenarios.py)")
+    ap.add_argument("--n-obs", type=int, default=1, help="benchmark: number of obstacles (= N_OBS_MAX)")
+    ap.add_argument("--resume", action="store_true", help="keep the runs already in the csv, simulate the others")
     args = ap.parse_args()
+    if args.out is None:
+        args.out = (os.path.expanduser(f"~/colcon_ws/tests/benchmark/pilot/{args.scenario}/N{args.n_obs}")
+                    if args.scenario else os.path.expanduser("~/colcon_ws/tests/monte_carlo"))
 
     raw = yaml.safe_load(open(args.config))
     if args.formulation:
@@ -72,26 +87,66 @@ def main():
     y_dot_max = float(raw["obstacle_types"]["human"]["y_dot_max"])
     a_max = float(raw["obstacle_types"]["human"]["a_max"])
     r_obs = float(raw["obstacle_types"]["human"]["radius"])
-    runs = sample_runs(args.n, args.seed, y_dot_max, raw["simulation"]["goal_tolerance"])
-
     os.makedirs(args.out, exist_ok=True)
     out_csv = os.path.join(args.out, f"{form}_seed{args.seed}.csv")
-    print(f"formulation {form}, {args.n} runs, seed {args.seed} -> {out_csv}")
+    if args.scenario:
+        raw["obstacles"]["N_OBS_MAX"] = max(args.n_obs, 1)
+        raw["obstacles"]["homotopy_restart"] = dict(raw["obstacles"].get("homotopy_restart") or {})
+        if form != "support_switch":
+            raw["obstacles"]["homotopy_restart"]["K"] = 0
+        runs = [sample_run(args.scenario, args.n_obs, args.seed, i, r_obs, y_dot_max, a_max) for i in range(args.n)]
+        snap = os.path.join(args.out, "config_snapshot.yaml")
+        if not os.path.exists(snap):
+            with open(snap, "w") as f:
+                yaml.safe_dump(yaml.safe_load(open(args.config)), f, sort_keys=False)
+    else:
+        runs = sample_runs(args.n, args.seed, y_dot_max, raw["simulation"]["goal_tolerance"])
 
-    solver = build_solver(Cfg(copy.deepcopy(raw)), GOAL)      # one OCP for all the runs
     rows = []
+    if args.resume and os.path.exists(out_csv):
+        with open(out_csv) as f:
+            rows = [r for r in csv.DictReader(f) if int(r["run"]) < args.n]
+        for r in rows:        # back to numbers for the summary
+            for k, v in r.items():
+                try:
+                    r[k] = {"True": True, "False": False}[v] if v in ("True", "False") else (
+                        int(v) if v.lstrip("-").isdigit() else float(v))
+                except ValueError:
+                    pass
+    done = {r["run"] for r in rows}
+    print(f"formulation {form}, {args.n} runs, seed {args.seed}"
+          f"{', scenario %s, %d obstacles' % (args.scenario, args.n_obs) if args.scenario else ''}"
+          f"{', %d already done' % len(done) if done else ''} -> {out_csv}")
+
+    goal0 = np.array(runs[0]["goal"]) if args.scenario else GOAL
+    solver = build_solver(Cfg(copy.deepcopy(raw)), goal0) if len(done) < args.n else None  # one OCP for all the runs
     wall0 = time.time()
     for i, r in enumerate(runs):
+        if i in done:
+            continue
         d = copy.deepcopy(raw)
-        d["robot"]["x_init"] = r["start"].tolist()
-        d["obstacles"]["instances"] = [dict(type="circular", pos=r["obs"].tolist(), center=GOAL.tolist(),
-                                            r_obs=r_obs, speed=r["speed"], clockwise=False,
-                                            y_dot_max=y_dot_max, a_max=a_max)]
-        _, _, res = simulate(Cfg(d), GOAL, T_MAX, 0.0, args.seed, solver=solver, verbose=False)
-        row = dict(run=i, speed=round(r["speed"], 3), radius=round(r["radius"], 3), angle=round(r["angle"], 3),
-                   start_x=round(r["start"][0], 3), start_y=round(r["start"][1], 3), **res)
+        if args.scenario:
+            apply_run(d, r, args.n_obs)
+            goal = np.array(r["goal"])
+        else:
+            goal = GOAL
+            d["robot"]["x_init"] = r["start"].tolist()
+            d["obstacles"]["instances"] = [dict(type="circular", pos=r["obs"].tolist(), center=GOAL.tolist(),
+                                                r_obs=r_obs, speed=r["speed"], clockwise=False,
+                                                y_dot_max=y_dot_max, a_max=a_max)]
+        _, _, res = simulate(Cfg(d), goal, T_MAX, 0.0, args.seed, solver=solver, verbose=False)
+        if args.scenario:
+            row = dict(run=i, scenario=args.scenario, n_obs=args.n_obs,
+                       start_x=round(r["start"][0], 3), start_y=round(r["start"][1], 3),
+                       goal_x=round(r["goal"][0], 3), goal_y=round(r["goal"][1], 3), **res)
+            label = f"{args.scenario} N={args.n_obs}"
+        else:
+            row = dict(run=i, speed=round(r["speed"], 3), radius=round(r["radius"], 3), angle=round(r["angle"], 3),
+                       start_x=round(r["start"][0], 3), start_y=round(r["start"][1], 3), **res)
+            label = f"v={r['speed']:.2f} R={r['radius']:.2f}"
         rows.append(row)
-        print(f"[{i + 1:3d}/{args.n}] v={r['speed']:.2f} R={r['radius']:.2f}  "
+        rows.sort(key=lambda q: q["run"])
+        print(f"[{i + 1:3d}/{args.n}] {label}  "
               f"{'GOAL %5.1f s' % res['time'] if res['reached'] else 'NO GOAL     '}  "
               f"min dist {res['min_clear']:+.3f} m{'  COLLISION' if res['collided'] else ''}  "
               f"solve {res['solve_mean_ms']:.1f} +- {res['solve_std_ms']:.1f} ms  fails {res['fails']}", flush=True)

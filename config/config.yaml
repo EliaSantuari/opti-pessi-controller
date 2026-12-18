@@ -80,10 +80,12 @@ obstacles:
   #   robust_support
   #   naive                  optimistic branch only, obstacle still at its position, radius r
   #   scenario               one branch, half-planes of sampled obstacle positions (scenario-based MPC, de Groot 2021)
+  #   support_switch         support + homotopy restart (K of homotopy_restart, at least 1)
   formulation: "support"
-  # Scenario-based MPC (formulation: scenario, scenario_sampling.py): obstacle with constant acceleration uniform in
-  # |a| <= a_max, speed <= v_max; S samples per node from eps, beta, s_bar = M; the M closest ones enter the OCP
-  scenario: {eps: 0.05, beta: 1.0e-6, M: 10, seed: 0}
+  # Scenario-based MPC (formulation: scenario, scenario_sampling.py): obstacle with constant acceleration in
+  # |a| <= a_max, speed <= v_max; S samples per node from eps, beta, s_bar = M; the M closest ones enter the OCP.
+  # sigma: acceleration ~ N(0, sigma a_max) per axis truncated to the disc |a| <= a_max (0 = uniform in the disc)
+  scenario: {eps: 0.05, beta: 1.0e-6, M: 10, seed: 0, sigma: 0.3333}
   safety_factor: 1.0            # multiplies r + margin in both branches (as the old r_dynamic * 1.8): regenerate after a change
   hard_corners: false            # robot corners (end and middle of each step) vs separating line: true HARD, false soft (as before)
   corner_penalty: 1.0e+5         # linear slack weight of the robot corners (quadratic 10x); 1e3 = old value: regenerate after a change
