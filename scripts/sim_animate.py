@@ -8,6 +8,7 @@ The robot follows the LIPM of the OCP (the plan of the last solve), the MPC solv
   cd ~/colcon_ws/src/legged_control/acados_legged_controller/scripts
   LD_LIBRARY_PATH=$HOME/acados/lib PYTHONPATH= ~/opti_pessi_acados/acados_env/bin/python sim_animate.py --goal 1.0 0.2
   ... sim_animate.py --goal 1.0 0.2 --save run.gif      (also writes a GIF)
+  ... sim_animate.py --monitor monitor.png              (cost, slacks and branches over time; 'show' = window)
 
 The OCP is generated in /tmp/sim_animate_ocp (c_generated_code is not touched).
 """
@@ -398,15 +399,24 @@ def simulate(cfg, goal, t_max, noise, seed, solver=None, verbose=True):
 
         
         status = solver.solve()
+        # MONITOR: cost (total and slacks) of the first solve and of the restart, agreement of the two branches
+        mon = dict(Ja=np.nan, Sa=np.nan, Jb=np.nan, Sb=np.nan, restart=False, switch=False, dot_min=np.nan)
+        cost_after = False
         if status in (0, 2):
             x_prev = [solver.get(kk, "x") for kk in range(N + 1)]
             u_prev = [solver.get(kk, "u") for kk in range(N)]
+            if nb == 2 and obstacles:
+                mon["dot_min"] = min(float(np.dot(u_prev[kk][8 + 3 * i: 10 + 3 * i], u_prev[kk][nub + 8 + 3 * i: nub + 10 + 3 * i]))
+                                     for kk in range(1, N) for i in range(len(obstacles)))
+            cost_after = True
             # HOMOTOPY RESTART: second solve with the optimistic branch started on the pessimistic plan
             # (e.g. optimistic in front of the obstacle, pessimistic behind), the cheaper solution is kept
             disagree = any(np.dot(u_prev[kk][8 + 3 * i: 10 + 3 * i], u_prev[kk][nub + 8 + 3 * i: nub + 10 + 3 * i]) < 0.0
                            for kk in range(1, N) for i in range(len(obstacles)))
             if hr_K > 0 and nb == 2 and obstacles and n_iter % hr_K == 0 and (disagree or not hr_dis):
                 J_a = solver.get_cost()
+                mon.update(Ja=J_a, Sa=solver.get_cost(slacks_cost_only=True), restart=True)
+                cost_after = False
                 solver.reset()                          # no memory of the first solve (multipliers, QP)
                 for kk in range(N + 1):
                     xpe = x_prev[kk][11:22]
@@ -416,7 +426,10 @@ def simulate(cfg, goal, t_max, noise, seed, solver=None, verbose=True):
                         solver.set(kk, "u", np.concatenate([upe, upe]))
                 status_b = solver.solve()
                 n_restart += 1
-                if status_b in (0, 2) and solver.get_cost() < J_a:
+                if status_b in (0, 2):
+                    mon.update(Jb=solver.get_cost(), Sb=solver.get_cost(slacks_cost_only=True))
+                if status_b in (0, 2) and mon["Jb"] < J_a:
+                    mon["switch"] = True
                     x_prev = [solver.get(kk, "x") for kk in range(N + 1)]
                     u_prev = [solver.get(kk, "u") for kk in range(N)]
                     n_switch += 1
@@ -428,6 +441,8 @@ def simulate(cfg, goal, t_max, noise, seed, solver=None, verbose=True):
             x_prev = [np.concatenate([x] * nb) for _ in range(N + 1)]
             u_prev = [u_init.copy() for _ in range(N)]
         ms_total = (time.perf_counter() - tic) * 1e3
+        if cost_after:           # no restart: the solver still holds the first solution (outside the timing)
+            mon.update(Ja=solver.get_cost(), Sa=solver.get_cost(slacks_cost_only=True))
 
         frames.append(dict(
             t=t, robot=x[0:3].copy(), status=status, ms=solver.get_stats("time_tot") * 1e3,
@@ -438,7 +453,7 @@ def simulate(cfg, goal, t_max, noise, seed, solver=None, verbose=True):
             pess=np.array([xx[11 * i_pe: 11 * i_pe + 3] for xx in x_prev]) if i_pe is not None else np.zeros((0, 3)),
             t_start=[x_prev[kk][11 * i_pe + 10] for kk in range(N)] if i_pe is not None else [],
             t_set=[x_prev[kk][11 * i_pe + 10] + u_prev[kk][nub * i_pe + 7] for kk in range(N)] if i_pe is not None else [],
-            scenario=sc_frame))
+            scenario=sc_frame, mon=mon))
 
         # apply DT_SUB of the step: LIPM of the OCP with the CoP of u0, obstacles move
         h = min(DT_SUB, t_left)
@@ -627,6 +642,8 @@ def main():
                     help="write the paths of robot and obstacles to this .json (compare_sim_paths.py)")
     ap.add_argument("--note", default=None, help="label of the run in the comparison (default: the formulation)")
     ap.add_argument("--no-anim", action="store_true", help="no animation window (e.g. only --record)")
+    ap.add_argument("--monitor", default=None, metavar="FILE",
+                    help="plot of cost, slacks and branches over time to FILE (.png, also .pdf); 'show' = window")
     args = ap.parse_args()
 
     raw = yaml.safe_load(open(args.config))
@@ -635,8 +652,70 @@ def main():
     frames, obstacles, result = simulate(cfg, goal, args.t_max, args.noise, args.seed)
     if args.record:
         record(args.record, raw, goal, frames, result, args.note)
+    if args.monitor:
+        monitor_plot(cfg, frames, obstacles, result, args.monitor)
     if not args.no_anim:
         animate(cfg, goal, frames, obstacles, args.speed, args.save)
+
+
+def monitor_plot(cfg, frames, obstacles, result, path):
+    """Cost and branches over time: total cost of the first solve (A) and of the restart (B, optimistic branch
+    started on the pessimistic plan), slack cost, agreement of the separating lines of the two branches
+    (min a_op . a_pe, < 0: opposite sides of an obstacle), distance between the two CoM plans, robot clearance."""
+    import matplotlib
+    if path != "show":
+        matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    t = np.array([f["t"] for f in frames])
+    m = {k: np.array([f["mon"][k] for f in frames], float) for k in ("Ja", "Sa", "Jb", "Sb", "dot_min")}
+    rs = np.array([f["mon"]["restart"] for f in frames])
+    sw = np.array([f["mon"]["switch"] for f in frames])
+    gap_max = np.array([np.max(np.linalg.norm(f["opti"][:, 0:2] - f["pess"][:, 0:2], axis=1))
+                        if len(f["opti"]) and len(f["pess"]) else np.nan for f in frames])
+    gap_end = np.array([np.linalg.norm(f["opti"][-1, 0:2] - f["pess"][-1, 0:2])
+                        if len(f["opti"]) and len(f["pess"]) else np.nan for f in frames])
+    bx, by = body_size(cfg)
+    clear = np.array([min([clearance(op, o.r, f["robot"][0:2], f["robot"][2], bx, by)
+                           for (op, _), o in zip(f["obs"], obstacles)] or [np.nan]) for f in frames])
+
+    fig, ax = plt.subplots(5, 1, figsize=(10, 12), sharex=True)
+    ax[0].semilogy(t, m["Ja"], color="#1f77b4", lw=1.2, label="J A (first solve)")
+    if rs.any():
+        ax[0].semilogy(t[rs], m["Jb"][rs], "o", ms=4, mfc="none", color="#d62728", label="J B (restart)")
+    ax[0].set_ylabel("cost")
+    ax[1].semilogy(t, np.maximum(m["Sa"], 1e-9), color="#1f77b4", lw=1.2, label="slack cost A")
+    if rs.any():
+        ax[1].semilogy(t[rs], np.maximum(m["Sb"][rs], 1e-9), "o", ms=4, mfc="none", color="#d62728", label="slack cost B")
+    ax[1].set_ylabel("slack cost")
+    ax[2].plot(t, m["dot_min"], color="#2ca02c", lw=1.2, label="min a_op . a_pe")
+    ax[2].axhline(0.0, color="k", lw=0.8)
+    ax[2].set_ylim(-1.1, 1.1)
+    ax[2].set_ylabel("lines agreement")
+    ax[3].plot(t, gap_max, color="#9467bd", lw=1.2, label="max over the nodes")
+    ax[3].plot(t, gap_end, color="#9467bd", lw=1.0, ls="--", label="last node")
+    ax[3].set_ylabel("|c_op - c_pe| [m]")
+    ax[4].plot(t, clear, color="#ff7f0e", lw=1.2, label="robot - obstacles")
+    ax[4].axhline(0.0, color="k", lw=0.8)
+    ax[4].set_ylabel("clearance [m]")
+    ax[4].set_xlabel("t [s]")
+    for a in ax:
+        for ts in t[rs & ~sw]:
+            a.axvline(ts, color="#d62728", lw=0.5, alpha=0.25)
+        for ts in t[sw]:
+            a.axvline(ts, color="#d62728", lw=1.2, alpha=0.8)
+        a.grid(alpha=0.3)
+        a.legend(loc="upper right", fontsize=8)
+    form = result.get("formulation", "")
+    fig.suptitle(f"{form}: restarts {result.get('restarts', 0)} (thin red), switches {result.get('switches', 0)} (thick red), "
+                 f"{'GOAL %.1f s' % result['time'] if result['reached'] else 'NO GOAL'}")
+    fig.tight_layout()
+    if path == "show":
+        plt.show()
+    else:
+        fig.savefig(path, dpi=150)
+        fig.savefig(os.path.splitext(path)[0] + ".pdf")
+        print(f"monitor: {path}")
+    plt.close(fig)
 
 
 def record(path, raw, goal, frames, result, note=None):
